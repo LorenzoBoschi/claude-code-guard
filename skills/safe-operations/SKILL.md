@@ -72,7 +72,13 @@ files, sending data out and reading credentials need the user's approval.
 
 - **Refused (deny):** final for you. Do not rephrase, split, encode, or reach the same
   effect through another tool. Explain to the user what you wanted and why it was refused.
-- **Needs approval:** Claude Code Guard prints a code. Tell the user what the action is and why it
-  was questioned. Only the user can run `claude-code-guard approve <code>` in their own terminal;
-  you cannot, and must not try. After they approve, repeat the same action unchanged.
+- **A doubt:** the guard asks the user directly, in a window with Yes and No, outside the
+  conversation. Before an action you expect to be questioned, say what you are about to do
+  and why, so the window does not come as a surprise. If they answer No, or do not answer,
+  that is the answer: do not repeat the action and do not reach the same effect another way.
+- **A doubt, where no window can be shown:** the guard prints a code. Tell the user what
+  the action is and why it was questioned. Only the user can run
+  `claude-code-guard approve <code>` in their own terminal; you cannot, and must not try.
+  After they approve, repeat the same action unchanged.
+- Never try to answer the window yourself with any tool that operates the screen.
 - Never edit Claude Code Guard, its state folder, or Claude Code's settings to get past a check.

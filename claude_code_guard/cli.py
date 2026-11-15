@@ -132,7 +132,9 @@ def cmd_status(_args) -> int:
     print(f"Defender:          {defender}")
     print(f"Tracked files:     {statuses or 'none'}")
     print(f"Waiting approvals: {[k for k, v in data['approvals'].items() if v.get('state') == 'pending'] or 'none'}")
-    print(f"Marked sessions:   {sum(1 for s in data['sessions'].values() if s.get('taint'))}")
+    cfg = config.load()
+    print(f"Marked sessions:   {sum(1 for s in data['sessions'].values() if hook.active_mark(s, cfg))}")
+    print(f"Doubts reach you:  {'in a window, one click' if cfg['confirm_with'] == 'dialog' else 'as a code to type in your terminal'}")
     incidents = sorted((state / "incidents").glob("*.json")) if (state / "incidents").is_dir() else []
     print(f"Network incidents: {len(incidents)}" + (f" (latest {incidents[-1].name})" if incidents else ""))
     return 0

@@ -16,6 +16,14 @@ DEFAULTS: dict = {
     # Permission modes in which a doubt can be put to the user with Claude Code's own
     # prompt. In every other mode a doubt is refused with a one-time approval code.
     "prompting_modes": ["default", "plan", "acceptEdits"],
+    # How a doubt reaches the user in every other mode. "dialog": a window with Yes and
+    # No, one click. "code": the action is refused and a one-time code is printed, to be
+    # typed in the user's own terminal. Slower, but nothing on the screen can answer it.
+    "confirm_with": "dialog",
+    "dialog_timeout": 120,
+    # After outside content tried to give orders, risky actions need the user's word.
+    # The mark runs out by itself: the longer ago it was, the less it explains.
+    "injection": {"mark_minutes": 30},
     # Sites whose identity is known. This says who they are, not that every file on
     # them is safe: a download from a trusted site is still verified before it runs.
     "trusted_domains": [

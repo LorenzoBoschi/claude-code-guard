@@ -14,7 +14,7 @@ import re
 import sys
 import time
 
-from . import config, files, injection, ledger, shell, urls
+from . import config, files, injection, ledger, prompt, shell, urls
 from .policy import ALLOW, ASK, DENY, Verdict
 
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
@@ -34,7 +34,8 @@ CONTEXT = "\n".join([
     "- Downloads: never pipe a download into an interpreter. Save the file, run `claude-code-guard verify <file>` (add --sha256 <value> when the publisher states one), and only then run it.",
     "- Programs nothing vouches for: start them with `claude-code-guard run -- <program>`; a connection to an unusual port ends the program at once and quarantines it.",
     "- A refusal is final for you. Do not rephrase the command, split it, encode it or use another tool to get the same effect. Explain to the user what you wanted and why.",
-    "- When Claude Code Guard asks for the user's approval it prints a code. Only the user can run `claude-code-guard approve <code>`, in their own terminal.",
+    "- A doubt is put to the user directly, in a window with Yes and No, outside this conversation. If they refuse or do not answer, that is the answer: do not retry.",
+    "- Where no window can be shown the guard prints a code instead. Only the user can run `claude-code-guard approve <code>`, in their own terminal.",
     f'- If `claude-code-guard` is not on PATH, the same command is:  python -I "{config.ROOT / "hooks" / "command.py"}" <verify|site|check|run|status> ...',
 ])
 
@@ -140,7 +141,7 @@ def pre_tool(event: dict, cfg: dict) -> tuple[Verdict, dict]:
         if _SENDING_TOOL.search(tool.rsplit("__", 1)[-1]):
             risky.append("sends data out")
 
-    taint = session.get("taint")
+    taint = active_mark(session, cfg)
     if risky and taint:
         verdict.add(ASK, "after-injection", f"This action {' and '.join(risky)}. Earlier in this session {taint['source']} returned text addressed to the AI ({taint['kinds']}); this is the kind of action such text tries to cause.")
     elif "sends data out" in risky:
@@ -150,8 +151,43 @@ def pre_tool(event: dict, cfg: dict) -> tuple[Verdict, dict]:
     return verdict, info
 
 
+def active_mark(session: dict, cfg: dict) -> dict | None:
+    """The session's injection mark, while it still counts."""
+    taint = session.get("taint")
+    if taint and time.time() - taint["ts"] < cfg["injection"]["mark_minutes"] * 60:
+        return taint
+    return None
+
+
+def _describe(event: dict) -> str:
+    """The action in the fewest words: the command itself, or the tool's input."""
+    inp = event.get("tool_input") or {}
+    return str(inp.get("command") or inp.get("url") or inp.get("file_path") or inp)
+
+
+def _ask_in_a_window(verdict: Verdict, event: dict, cfg: dict) -> str | None:
+    """One click instead of a code. Returns "yes", "no", "timeout", or None if no window can be shown."""
+    tool = event.get("tool_name") or ""
+    findings = [f.detail for f in verdict.findings if f.level == ASK]
+    seconds = cfg["dialog_timeout"]
+    answer = prompt.ask_user(prompt.doubt_text(tool, _redact(_describe(event), 700), findings, seconds), timeout=seconds)
+    if answer == prompt.YES and any(f.rule == "after-injection" for f in verdict.findings):
+        # The same click that allowed the action can end the questions for this session.
+        again = prompt.ask_user(
+            "Allowed, this once.\n\nThis session is marked because outside content tried to give orders. "
+            "While it is marked, downloads, running outside files, sending data and reading credentials are put to you.\n\n"
+            "Yes  =  remove the mark: stop asking for this session.\nNo  =  keep asking each time.",
+            timeout=30)
+        if again == prompt.YES:
+            data = ledger.load()
+            _session(data, event)["taint"] = None
+            ledger.save(data)
+            ledger.audit("mark-cleared", by="dialog")
+    return answer
+
+
 def _decide(verdict: Verdict, event: dict, cfg: dict) -> dict | None:
-    """Turn a verdict into the hook answer, handling approval codes."""
+    """Turn a verdict into the hook answer: a prompt, a window, or an approval code."""
     level = verdict.level
     tool = event.get("tool_name") or ""
     if level == ALLOW:
@@ -163,7 +199,7 @@ def _decide(verdict: Verdict, event: dict, cfg: dict) -> dict | None:
         mode = event.get("permission_mode")
         if mode is None or mode in cfg["prompting_modes"]:
             return _answer("ask", "Claude Code Guard wants your decision.\n" + verdict.reason())
-        # A mode that never prompts: the user approves out of band, with a one-time code.
+        # A mode that never prompts: the user decides out of band.
         code = hashlib.sha256((tool + json.dumps(event.get("tool_input"), sort_keys=True, default=str)).encode()).hexdigest()[:10]
         data = ledger.load()
         approval = data["approvals"].get(code)
@@ -173,6 +209,17 @@ def _decide(verdict: Verdict, event: dict, cfg: dict) -> dict | None:
             ledger.save(data)
             ledger.audit("approved-run", tool=tool, code=code)
             return None
+        if cfg["confirm_with"] == "dialog":
+            answer = _ask_in_a_window(verdict, event, cfg)
+            if answer == prompt.YES:
+                ledger.audit("approved-dialog", tool=tool)
+                return None
+            if answer in (prompt.NO, prompt.TIMEOUT):
+                ledger.audit("refused-dialog", tool=tool, answer=answer)
+                said = "refused" if answer == prompt.NO else f"did not answer within {cfg['dialog_timeout']} seconds"
+                return _answer("deny", reason + f"\nThe user was asked in a window and {said}. Do not repeat the action "
+                               "and do not look for another way to the same effect. Say what you wanted and carry on with the rest.")
+            # No window could be shown here: fall back to a code.
         data["approvals"][code] = {"state": "pending", "ts": now, "tool": tool,
                                    "what": _redact(str(event.get("tool_input")), 400), "why": verdict.reason()}
         data["approvals"] = {k: v for k, v in data["approvals"].items() if now - v["ts"] < 86400}
@@ -233,8 +280,10 @@ def post_tool(event: dict, cfg: dict) -> dict | None:
         if len(paths) > 5:
             notes.append(f"CLAUDE CODE GUARD registered {len(paths) - 5} more downloaded files as unverified; each is checked when it is about to run.")
 
+    # Outside content: what a web tool or a connector returned, and what a download printed.
+    # A shell command that merely mentions an address is not outside content.
     external = tool in ("WebFetch", "WebSearch") or tool.startswith("mcp__") or (
-        tool in ("Bash", "PowerShell") and "://" in str(inp.get("command") or ""))
+        tool in ("Bash", "PowerShell") and pending is not None)
     if external:
         text = json.dumps(event.get("tool_response"), ensure_ascii=False, default=str)[:600_000]
         hits = injection.scan(text)

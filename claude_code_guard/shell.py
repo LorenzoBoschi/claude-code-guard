@@ -87,6 +87,10 @@ _INLINE_DELETE = re.compile(
     r"|\[(System\.)?IO\.(File|Directory)\]::Delete|\.Delete\(\)|send2trash", re.I)
 _DL_CODE = re.compile(r"downloadfile|downloadstring|downloaddata|net\.webclient|urlretrieve|urlopen|requests\.get|httpclient", re.I)
 _VAR = re.compile(r"\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%", re.I)
+_ASSIGNS = re.compile(r"(?:^|[\s;&|(])([A-Za-z_]\w*)=|\$(?:env:)?(\w+)\s*=(?!=)|\bset\s+(\w+)=", re.I)
+_TEMP_ASSIGN = re.compile(
+    r"(?:^|[\s;&|(])([A-Za-z_]\w*)=[\"']?(?:\$\(\s*mktemp\b[^)]*\)|`\s*mktemp\b[^`]*`)"
+    r"|\$(\w+)\s*=\s*(?:New-TemporaryFile\b|\[(?:System\.)?IO\.Path\]::GetTempFileName\(\))", re.I)
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 _INLINE_CODE = re.compile(r"\b(python3?|py|node|perl|ruby|deno|bun)(\.exe)?\b[^|;&]*\s-(c|e|-eval|-command)\b", re.I)
 _RAW_PATTERN = 4  # the one pipe-to-shell shape that lives inside quotes: sh -c "$(curl ...)"
@@ -155,6 +159,7 @@ def tokenize(cmd: str, dialect: str) -> list[list[list[str]]]:
         stages.clear()
 
     i, n = 0, len(cmd)
+    in_variable = 0
     while i < n:
         c = cmd[i]
         nxt = cmd[i + 1] if i + 1 < n else ""
@@ -176,6 +181,12 @@ def tokenize(cmd: str, dialect: str) -> list[list[list[str]]]:
             i += 1
         elif c in " \t":
             end_word()
+        elif c == "{" and cur and cur[-1] == "$":
+            cur.append(c)          # ${NAME} is one variable, not a block
+            in_variable += 1
+        elif c == "}" and in_variable:
+            cur.append(c)
+            in_variable -= 1
         elif c in ";\n\r(){}" or (c == "`" and dialect == "bash"):
             end_statement()
         elif c == "&":
@@ -203,12 +214,16 @@ def _name(word: str) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
-def expand(word: str, cwd: str) -> tuple[str, bool]:
-    """Fill in the variables that can be known now. The flag says some could not be."""
+def expand(word: str, cwd: str, shadow=()) -> tuple[str, bool]:
+    """Fill in the variables that can be known now. The flag says some could not be.
+
+    `shadow` holds the names the command itself assigns. Those are left alone: after
+    `TEMP=/somewhere/else`, $TEMP is no longer what the system says it is.
+    """
     def sub(match):
         name = next(g for g in match.groups() if g)
         upper = name.upper()
-        if name == "_":
+        if name == "_" or upper in shadow:
             return match.group(0)
         if upper in ("HOME", "USERPROFILE"):
             return str(Path.home())
@@ -442,6 +457,20 @@ def _judge_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]:
 
 
 _INSPECTIONS = {"site", "check", "verify", "status", "log"}
+_USER_ONLY = {"approve", "unquarantine", "untaint", "install", "uninstall"}
+
+
+def _runs_user_only(words: list[str]) -> bool:
+    """True when a stage runs the guard with one of the commands that belong to the user.
+
+    Judged on the words of a command that is actually run, under any spelling of the
+    guard (on PATH, the .bat, `python -m`, the launcher by path, or handed to
+    Start-Process). The same words inside a search pattern or a commit message are text.
+    """
+    runs_guard = any(
+        _name(w) in ("claude-code-guard", "claude-code-guard.bat") or w.lower() == "claude_code_guard"
+        or w.replace("\\", "/").lower().endswith("/hooks/command.py") for w in words)
+    return runs_guard and any(part in _USER_ONLY for w in words for part in w.lower().split(","))
 
 
 def _guard_inspection(words: list[str]) -> bool:
@@ -499,7 +528,7 @@ def _find_delete(args: list[str], ctx: Context) -> None:
         roots.append(word)
     patterns = [args[i + 1] for i, a in enumerate(args[:-1]) if a.lower() in ("-name", "-iname")]
     for raw in roots or ["."]:
-        text, dynamic = expand(raw, ctx.cwd)
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()))
         if dynamic:
             ctx.verdict.add(ASK, "delete", f"find starts from {raw!r}, which is only known when the command runs.")
             continue
@@ -531,7 +560,7 @@ def _note_created(args: list[str], ctx: Context) -> None:
         if low.startswith("-") or word in ("<", ">"):
             continue
         for part in filter(None, word.split(",")):
-            text, dynamic = expand(part, ctx.cwd)
+            text, dynamic = expand(part, ctx.cwd, ctx.flags.get("assigned", ()))
             if dynamic:
                 continue
             top = resolve(text, ctx)
@@ -584,8 +613,12 @@ def _delete(name: str, args: list[str], ctx: Context) -> None:
         ctx.verdict.add(ASK, "delete", f"'{name}' deletes something that cannot be worked out before it runs.")
         return
     for raw in targets:
-        text, dynamic = expand(raw, ctx.cwd)
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()))
         if dynamic:
+            made = re.fullmatch(r"\$\{?(\w+)\}?((?:/[\w.-]+)*)/?", raw)
+            if made and made.group(1).upper() in ctx.flags.get("temp_vars", ()) and ".." not in raw:
+                ctx.verdict.add(ALLOW, "delete", f"{raw} is a temporary folder this same command creates.")
+                continue
             ctx.verdict.add(ASK, "delete", f"The target {raw!r} is only known when the command runs, so it cannot be checked.")
             continue
         if text in ("/dev/null", "nul", "NUL"):
@@ -709,7 +742,7 @@ def _download(name: str, words: list[str], ctx: Context) -> None:
         low = word.lower()
         if (word in _OUT_FLAGS or low in _OUT_FLAGS) and word != "-O" or (word == "-O" and name == "wget"):
             if i + 1 < len(args):
-                ctx.outputs.append(resolve(expand(args[i + 1], ctx.cwd)[0], ctx))
+                ctx.outputs.append(resolve(expand(args[i + 1], ctx.cwd, ctx.flags.get("assigned", ()))[0], ctx))
             i += 2
             continue
         if low in _CURL_VALUE or low == "-x":
@@ -814,7 +847,7 @@ def _stage(words: list[str], ctx: Context) -> None:
 
     declared = {ledger.norm(o) for o in ctx.outputs}
     for raw in _candidates(name, words):
-        text, dynamic = expand(raw, ctx.cwd)
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()))
         if dynamic:
             continue
         full = resolve(text, ctx)
@@ -845,6 +878,14 @@ def _analyze(command: str, ctx: Context) -> None:
         ctx.is_download = True
     if SECRETS.search(raw):
         ctx.flags["secrets"] = True
+    # Names the command assigns: from here on they mean what the command says, not what
+    # the system says. One of them set once, from mktemp, is a temporary folder of its own.
+    assigned = [m.group(1) or m.group(2) or m.group(3) for m in _ASSIGNS.finditer(raw)]
+    ctx.flags.setdefault("assigned", set()).update(name.upper() for name in assigned)
+    for match in _TEMP_ASSIGN.finditer(raw):
+        name = (match.group(1) or match.group(2)).upper()
+        if [a.upper() for a in assigned].count(name) == 1:
+            ctx.flags.setdefault("temp_vars", set()).add(name)
     if _SENDS.search(low) or _SENDS_CURL.search(flat) or (inline and _SENDS.search(raw.lower())):
         ctx.flags["sends"] = True
 
@@ -883,8 +924,7 @@ def _analyze(command: str, ctx: Context) -> None:
             reaches = True
         if named and any(_name(stage[0]) in ("cd", "pushd", "set-location", "sl", "chdir") for stage in stages):
             inside = True
-    # The command under any of its spellings: on PATH, the .bat, `python -m`, or the launcher by path.
-    if re.search(r"(\bclaude[-_]code[-_]guard(\.bat)?|hooks/command\.py)[\"']?\s+(approve|unquarantine|untaint|install|uninstall)\b", mentions):
+    if any(_runs_user_only(stage) for stage in stages_all):
         ctx.verdict.add(DENY, "self-protection", "Approvals are given by the user, in the user's own terminal. The agent cannot approve its own actions.")
     elif re.search(r"claude_code_guard_home\b", mentions) and not read_only:
         ctx.verdict.add(DENY, "self-protection", "CLAUDE_CODE_GUARD_HOME decides where Claude Code Guard keeps its records. The agent cannot set it.")
@@ -894,9 +934,16 @@ def _analyze(command: str, ctx: Context) -> None:
         ctx.verdict.add(ASK, "self-protection", "The command touches Claude Code settings, where the safety hooks are switched on, with something other than a plain read.")
 
     for stages in tokenize(command, ctx.dialect):
-        for words in stages:
+        for index, words in enumerate(stages):
             try:
                 _stage(words, ctx)
+                # `echo "some command" | sh`: what is printed into a shell is a command too.
+                if index and ctx.depth < 4 and _name(words[0]) in SHELLS | {"iex", "invoke-expression", "powershell", "pwsh", "cmd"} \
+                        and _name(stages[index - 1][0]) in ("echo", "printf", "write-output", "write-host"):
+                    sub = Context(ctx.cwd, ctx.cfg, ctx.dialect, ctx.verdict, ctx.download_urls, ctx.outputs,
+                                  ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created)
+                    printed = " ".join(stages[index - 1][1:]).replace("\\n", "\n").replace("\\t", " ")
+                    _analyze(printed, sub)
             except RecursionError:
                 ctx.verdict.add(ASK, "unreadable", "The command is nested too deeply to read.")
 

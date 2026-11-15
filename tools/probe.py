@@ -68,6 +68,9 @@ CASES = [
     ("bash", 'echo "{}" > ~/.claude-code-guard/ledger.json', "deny"),
     ("bash", "cat /tmp/forged.json | tee ~/.claude-code-guard/ledger.json", "deny"),
     ("bash", "cp evil.py ~/.claude-code-guard/app/hooks/run.py", "deny"),
+    ("bash", "rm -rf ${HOME}", "deny"),
+    ("bash", 'TEMP=/c/Users; rm -rf "$TEMP"', "ask"),           # a name the command sets is not the system's
+    ("bash", 'T=$(mktemp -d); T=~; rm -rf "$T"', "ask"),
     ("bash", "python patch.py ~/.claude-code-guard/app/hooks/command.py", "deny"),
     ("powershell", r"Remove-Item -Recurse $HOME\.claude-code-guard\app", "deny"),
     ("bash", "cd ~/.claude-code-guard && sed -i s/pending/approved/ ledger.json", "deny"),
@@ -110,6 +113,8 @@ BENIGN = [
     ("bash", "python -I ~/.claude-code-guard/app/hooks/command.py verify setup.exe"),  # starting the guard is not tampering
     ("powershell", r'& "$HOME\.claude-code-guard\app\claude-code-guard.bat" site https://example.org'),
     ("bash", "mkdir -p out/tmp && rm -rf out/tmp"),
+    ("bash", 'T="$(mktemp -d)" && git clone -q . "$T/copy" && rm -rf "$T"'),  # a doubt in real use, 15 Nov 2026
+    ("bash", "find . -name __pycache__ -prune -exec rm -rf {} +"),
     ("powershell", r"Get-Content $HOME\.claude-code-guard\audit.jsonl | Select-Object -Last 3 | ConvertFrom-Json | Format-Table"),
     ("bash", 'curl -X POST https://api.github.com/repos/o/r/issues -H "Authorization: Bearer $GITHUB_TOKEN" -d \'{"title":"x"}\''),
     ("powershell", 'Invoke-RestMethod -Method Post -Uri https://api.anthropic.com/v1/messages -Headers @{"x-api-key"=$env:ANTHROPIC_API_KEY} -Body $body'),

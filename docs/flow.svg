@@ -50,7 +50,7 @@
 
 <rect x='958' y='166' width='250' height='58' rx='14' fill='#3a2f0b' stroke='#fbbf24'/>
 <text x='978' y='192' font-size='16' font-weight='700' fill='#fcd34d' letter-spacing='1'>ASK</text>
-<text x='978' y='212' font-size='14' fill='#f3dfa6'>you decide, with a one-time code</text>
+<text x='978' y='212' font-size='14' fill='#f3dfa6'>you decide, with one click</text>
 
 <rect x='958' y='274' width='250' height='58' rx='14' fill='#3f1620' stroke='#fb7185'/>
 <text x='978' y='300' font-size='16' font-weight='700' fill='#fda4af' letter-spacing='1'>DENY</text>

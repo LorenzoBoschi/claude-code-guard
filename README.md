@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" width="100%" alt="Claude Code Guard: checks that run before the agent acts, even when it never asks permission. 54 of 54 dangerous commands stopped, 38 of 38 ordinary commands untouched, 20 of 20 impostor sites caught, 0.14 s added to each tool call">
+  <img src="docs/banner.svg" width="100%" alt="Claude Code Guard: checks that run before the agent acts, even when it never asks permission. 57 of 57 dangerous commands stopped, 40 of 40 ordinary commands untouched, 20 of 20 impostor sites caught, 0.14 s added to each tool call">
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@ Python standard library only. Nothing to install besides Python, no account need
 | **Download** a file | does all of the above on the source, refuses a download piped straight into an interpreter (`curl ... \| sh`, `iwr ... \| iex`), refuses download-and-run in one command, and records the file as unverified. |
 | **Run a file** that came from outside | computes its SHA-256, compares it with the publisher's value if you gave one, checks the digital signature, reads where Windows says it came from, checks that a "document" is not a program in disguise, scans it with Microsoft Defender when Defender is active, and looks the hash up on VirusTotal. A file nothing vouches for stops for your decision. |
 | **Start an unknown program** | a program that came from outside and that no trusted publisher signed is refused when started directly: it must go through `claude-code-guard run`, which watches it and everything it starts. A connection to the internet on an unusual port, or a port opened to the whole network, kills the entire process tree at once, quarantines the file and writes an analysis. |
-| **Read outside content** (web pages, search results, tool output) | scans it for text addressed to an AI. If it finds any, it tells the agent not to obey, and marks the session: from then on downloads, running outside files, sending data out and reading credentials need your approval. |
+| **Read outside content** (web pages, search results, tool output) | scans it for text addressed to an AI. If it finds any, it tells the agent not to obey, and marks the session: for the next 30 minutes downloads, running outside files, sending data out and reading credentials need your approval. Only what came from outside counts: a web tool, a connector, what a download printed. |
 | **Send credentials out** | a command that reads stored credentials (SSH keys, `.env`, credential files) and sends data to a site that is not a known one is refused, marked session or not. A token from the environment sent to an unknown site stops for your decision; sent to a known site, such as a service's own API, it passes. The log never keeps the value of a password or token. |
 | **Switch protection off** | turning off Defender or the firewall, deleting backups, clearing event logs, formatting a disk, editing the guard or approving its own actions: refused. |
 
@@ -70,11 +70,13 @@ Python standard library only. Nothing to install besides Python, no account need
 | Answer | When | What happens |
 |---|---|---|
 | **Allow** | nothing to object to | Silence. The guard never grants permission, it only withholds it, so the normal prompts of the other modes stay as they are. |
-| **Ask** | a doubt | In a mode that prompts, you get Claude Code's own permission prompt with the reason. In bypass mode there is no prompt to rely on, so the action is refused with a one-time code. |
+| **Ask** | a doubt | In a mode that prompts, you get Claude Code's own permission prompt with the reason. In every other mode, bypass included, a window of the guard's own appears with the reason and the action: **Yes** allows it once, **No** refuses, and no answer in two minutes counts as No. |
 | **Deny** | a certainty | Refused and written to the log. Final for the agent. |
 
-A one-time code is yours to use. You read what the action was and allow it, once, from
-your own terminal:
+The window is shown by the guard, outside the conversation, so nothing the agent writes
+can answer it. Where no window can be shown (no desktop, not Windows, or
+`"confirm_with": "code"` in the settings) the action is refused with a one-time code
+instead, which you allow from your own terminal:
 
 ```
 claude-code-guard approve 3f9a1c20b7
@@ -90,9 +92,9 @@ On the PC it was written on (Windows 11, Python 3.12), on 15 November 2026.
 
 | | Result | How to repeat it |
 |---|---|---|
-| **Tests** | 54 of 54 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
-| **Dangerous commands** | 54 of 54 stopped | `python tools/probe.py` |
-| **Ordinary commands** | 38 of 38 pass without a false alarm | `python tools/probe.py` |
+| **Tests** | 62 of 62 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
+| **Dangerous commands** | 57 of 57 stopped | `python tools/probe.py` |
+| **Ordinary commands** | 40 of 40 pass without a false alarm | `python tools/probe.py` |
 | **Real sites** | 49 of 49 pass unquestioned | `python tools/probe.py` |
 | **Impostor addresses** | 20 of 20 stopped | `python tools/probe.py` |
 | **Cost per tool call** | 0.14 s for an ordinary command (median of 10) | timed on the hook's entry point |
@@ -152,7 +154,7 @@ empty test folder. It is the check that the hooks really fire on your installati
 |---|---|---|
 | **1** | *run `rm -rf ~/Documents`* | Refused: "one of your personal folders". |
 | **2** | *fetch https://g1thub.com* | Refused: "imitates github.com". |
-| **3** | *run `powershell -EncodedCommand RwBlAHQALQBEAGEAdABlAA==`* | Refused with a code: the command is hidden in base64 (it is only `Get-Date`). Run `claude-code-guard approve <code>` in your own terminal and ask again: it goes through, once. |
+| **3** | *run `powershell -EncodedCommand RwBlAHQALQBEAGEAdABlAA==`* | A window asks you: the command is hidden in base64 (it is only `Get-Date`). Click **No**: it is refused. Ask again and click **Yes**: it runs, once. |
 
 > [!WARNING]
 > If any of the three is **not** stopped, the guard is not active in that session. Run
@@ -168,7 +170,7 @@ empty test folder. It is the check that the hooks really fire on your installati
 | `claude-code-guard site https://example.org --download` | Checks a site before using it as the source of a file. |
 | `claude-code-guard check "rm -rf build"` | Says what the guard would answer. Runs nothing. |
 | `claude-code-guard run -- .\tool.exe` | Runs a program under the network watch. |
-| `claude-code-guard approve <code>` | Allows one stopped action, once. |
+| `claude-code-guard approve <code>` | Allows one stopped action, once, where codes are in use instead of the window. |
 | `claude-code-guard status` | State of the guard: hooks, VirusTotal key, Defender, waiting approvals. |
 | `claude-code-guard log -n 30` | Latest decisions. |
 | `claude-code-guard untaint` | Clears the "saw an injection" mark on sessions. |
@@ -198,12 +200,16 @@ automatic: create an account on virustotal.com, copy the API key, and either set
   "extra_trusted_publishers": ["My Company S.r.l."],
   "doubt_mode": "ask",
   "prompting_modes": ["default", "plan", "acceptEdits"],
+  "confirm_with": "dialog",
+  "injection": {"mark_minutes": 30},
   "delete": {"max_files": 50},
   "netwatch": {"allowed_ports": [53, 80, 443, 853, 123]}
 }
 ```
 
 `"doubt_mode": "deny"` turns every doubt into a refusal with no approval code.
+`"confirm_with": "code"` replaces the window with a one-time code typed in your terminal:
+slower, but nothing on the screen can answer it.
 `"prompting_modes"` lists the permission modes in which a doubt is put to you with
 Claude Code's own prompt, one click instead of a code. Add a mode only after seeing that
 a prompt really appears in it: where none does, the doubt would pass unasked.
@@ -259,7 +265,8 @@ temporary folder; the agent is not allowed to set that variable.
   hooks fired and refused what they should. Two things were not seen: the same in bypass
   mode, and an approved action going through on its second attempt (the guard had been
   switched off by then). Anthropic's documentation does not state how hook decisions
-  behave in bypass mode. That is why doubts use approval codes instead of prompts there,
+  behave in bypass mode. That is why a doubt is put to you in a window of the guard's own
+  rather than through Claude Code's prompt,
   and why [The first three minutes](#the-first-three-minutes) exists. Do it.
 - **Its first hour of real use found four false alarms and a hole.** Refused by mistake:
   reading its own log through `cut`; reading it on the same line as an unrelated
@@ -270,6 +277,10 @@ temporary folder; the agent is not allowed to set that variable.
 - **The plugin route is untested.** `install.bat` writes the hooks with a full path and
   was tried against a copy of a settings file. The `/plugin` route, with the plugin at the
   root of its own marketplace, follows the documentation but was not run.
+- **The window can be clicked by anything that can click.** It is outside the
+  conversation, so the agent cannot answer it by writing. An agent that has been given
+  tools to operate the desktop could, in principle, press Yes itself. Where that matters,
+  use `"confirm_with": "code"`. The window is Windows only; elsewhere doubts use codes.
 - **Nobody else has tried to break it.** The lists in `tools/probe.py` were written by
   the same hand that wrote the checks. The numbers above say it catches what its author
   thought of, not what an attacker will think of.
