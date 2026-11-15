@@ -1,0 +1,85 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 460' role='img' aria-label='The eight checks: deleting, visiting a site, downloading, running a file, unknown programs, outside content, credentials, and the guard itself'>
+<title>The eight checks: deleting, visiting a site, downloading, running a file, unknown programs, outside content, credentials, and the guard itself</title>
+<defs>
+  <linearGradient id='c-bg' x1='0' y1='0' x2='0.4' y2='1'>
+    <stop offset='0' stop-color='#050f0d'/><stop offset='0.55' stop-color='#0a1c18'/><stop offset='1' stop-color='#0f2b23'/>
+  </linearGradient>
+  <clipPath id='c-clip'><rect width='1280' height='460' rx='24'/></clipPath>
+</defs>
+<style>
+  text { font-family: 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif; }
+  .card { fill: #0b1f1b; fill-opacity: 0.82; stroke: #1d3d35; }
+  .icon { fill: none; stroke: #5eead4; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .h { font-size: 20px; font-weight: 700; fill: #ecfdf7; }
+  .t { font-size: 15px; fill: #b4d3c8; }
+</style>
+<g clip-path='url(#c-clip)'>
+<rect width='1280' height='460' fill='url(#c-bg)'/>
+
+<g transform='translate(72 28)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><path d='M6 9h16M10 9V6h8v3M8 9l1 14h10l1-14'/></g>
+  <text class='h' x='22' y='84'>Deleting</text>
+  <text class='t' x='22' y='114'>Resolves the real target,</text>
+  <text class='t' x='22' y='136'>weighs what it holds, asks</text>
+  <text class='t' x='22' y='158'>git if it can come back.</text>
+</g>
+<g transform='translate(361 28)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><circle cx='14' cy='14' r='10'/><ellipse cx='14' cy='14' rx='4.5' ry='10'/><path d='M4 14h20'/></g>
+  <text class='h' x='22' y='84'>Visiting a site</text>
+  <text class='t' x='22' y='114'>Spots look-alike names,</text>
+  <text class='t' x='22' y='136'>hidden destinations and</text>
+  <text class='t' x='22' y='158'>blocklisted addresses.</text>
+</g>
+<g transform='translate(650 28)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><path d='M14 4v13M8 12l6 6 6-6M5 23h18'/></g>
+  <text class='h' x='22' y='84'>Downloading</text>
+  <text class='t' x='22' y='114'>Nothing piped into a shell,</text>
+  <text class='t' x='22' y='136'>nothing run in the command</text>
+  <text class='t' x='22' y='158'>that fetched it.</text>
+</g>
+<g transform='translate(939 28)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><path d='M8 3h9l5 5v17H8zM17 3v5h5M11 17l3 3 5-6'/></g>
+  <text class='h' x='22' y='84'>Running a file</text>
+  <text class='t' x='22' y='114'>SHA-256, signature, origin,</text>
+  <text class='t' x='22' y='136'>disguise, Defender and</text>
+  <text class='t' x='22' y='158'>VirusTotal by hash.</text>
+</g>
+
+<g transform='translate(72 240)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><circle cx='14' cy='14' r='2'/><path d='M10 18a5.5 5.5 0 0 1 0-8M18 10a5.5 5.5 0 0 1 0 8M6.5 21.5a10.5 10.5 0 0 1 0-15M21.5 6.5a10.5 10.5 0 0 1 0 15'/></g>
+  <text class='h' x='22' y='84'>Unknown programs</text>
+  <text class='t' x='22' y='114'>Run under a network watch:</text>
+  <text class='t' x='22' y='136'>an odd connection ends the</text>
+  <text class='t' x='22' y='158'>whole process tree.</text>
+</g>
+<g transform='translate(361 240)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><path d='M5 6h18M5 12h18M5 18h9M18 17l6 6M24 17l-6 6'/></g>
+  <text class='h' x='22' y='84'>Outside content</text>
+  <text class='t' x='22' y='114'>Web pages and tool output</text>
+  <text class='t' x='22' y='136'>are data. Hidden orders</text>
+  <text class='t' x='22' y='158'>mark the session.</text>
+</g>
+<g transform='translate(650 240)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><circle cx='9' cy='19' r='5'/><path d='M12.5 15.5L24 4M19 9l3 3M22 6l2 2'/></g>
+  <text class='h' x='22' y='84'>Credentials</text>
+  <text class='t' x='22' y='114'>Stored keys and .env files</text>
+  <text class='t' x='22' y='136'>are not sent to a site</text>
+  <text class='t' x='22' y='158'>nobody vouches for.</text>
+</g>
+<g transform='translate(939 240)'>
+  <rect class='card' width='269' height='192' rx='16'/>
+  <g class='icon' transform='translate(22 22)'><rect x='6' y='12' width='16' height='12' rx='2'/><path d='M9 12V9a5 5 0 0 1 10 0v3'/></g>
+  <text class='h' x='22' y='84'>The guard itself</text>
+  <text class='t' x='22' y='114'>The agent cannot switch it</text>
+  <text class='t' x='22' y='136'>off, edit it, or approve</text>
+  <text class='t' x='22' y='158'>its own actions.</text>
+</g>
+</g>
+</svg>

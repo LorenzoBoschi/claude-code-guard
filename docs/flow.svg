@@ -1,0 +1,61 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 370' role='img' aria-label='How it is wired: Claude Code calls four hooks; the one before each tool answers allow, ask or deny'>
+<title>How it is wired: Claude Code calls four hooks; the one before each tool answers allow, ask or deny</title>
+<defs>
+  <linearGradient id='f-bg' x1='0' y1='0' x2='0.4' y2='1'>
+    <stop offset='0' stop-color='#050f0d'/><stop offset='0.55' stop-color='#0a1c18'/><stop offset='1' stop-color='#0f2b23'/>
+  </linearGradient>
+  <clipPath id='f-clip'><rect width='1280' height='370' rx='24'/></clipPath>
+</defs>
+<style>
+  text { font-family: 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif; }
+  .mono { font-family: ui-monospace, 'Cascadia Code', 'SF Mono', Consolas, 'Liberation Mono', monospace; }
+  .card { fill: #0b1f1b; fill-opacity: 0.82; stroke: #1d3d35; }
+  .wire { fill: none; stroke: #3f7566; stroke-width: 2; }
+</style>
+<g clip-path='url(#f-clip)'>
+<rect width='1280' height='370' fill='url(#f-bg)'/>
+
+<rect class='card' x='72' y='116' width='200' height='116' rx='16'/>
+<text x='172' y='164' font-size='22' font-weight='700' fill='#ecfdf7' text-anchor='middle'>Claude Code</text>
+<text x='172' y='192' font-size='15' fill='#b4d3c8' text-anchor='middle'>any permission mode</text>
+<text x='172' y='212' font-size='15' fill='#b4d3c8' text-anchor='middle'>every tool call</text>
+
+<path class='wire' d='M272 174H306M306 67V259M306 67H340M306 131H340M306 195H340M306 259H340'/>
+
+<g>
+  <rect class='card' x='340' y='40' width='540' height='54' rx='12'/>
+  <text class='mono' x='360' y='73' font-size='16' fill='#5eead4'>SessionStart</text>
+  <text x='560' y='73' font-size='16' fill='#b4d3c8'>tells the agent the rules</text>
+
+  <rect class='card' x='340' y='104' width='540' height='54' rx='12'/>
+  <text class='mono' x='360' y='137' font-size='16' fill='#5eead4'>UserPromptSubmit</text>
+  <text x='560' y='137' font-size='16' fill='#b4d3c8'>notes the sites you name yourself</text>
+
+  <rect x='340' y='168' width='540' height='54' rx='12' fill='#0f2f26' stroke='#34d399' stroke-width='1.5'/>
+  <text class='mono' x='360' y='201' font-size='16' font-weight='700' fill='#6ee7b7'>PreToolUse</text>
+  <text x='560' y='201' font-size='16' fill='#ecfdf7'>judges the action before it runs</text>
+
+  <rect class='card' x='340' y='232' width='540' height='54' rx='12'/>
+  <text class='mono' x='360' y='265' font-size='16' fill='#5eead4'>PostToolUse</text>
+  <text x='560' y='265' font-size='16' fill='#b4d3c8'>verifies downloads, scans what came back</text>
+</g>
+
+<path class='wire' d='M880 195C915 195 915 87 950 87' stroke='#34d399'/>
+<path class='wire' d='M880 195H950' stroke='#fbbf24'/>
+<path class='wire' d='M880 195C915 195 915 303 950 303' stroke='#fb7185'/>
+
+<rect x='958' y='58' width='250' height='58' rx='14' fill='#0f3a2c' stroke='#34d399'/>
+<text x='978' y='84' font-size='16' font-weight='700' fill='#6ee7b7' letter-spacing='1'>ALLOW</text>
+<text x='978' y='104' font-size='14' fill='#b9e8d3'>silence: the action runs</text>
+
+<rect x='958' y='166' width='250' height='58' rx='14' fill='#3a2f0b' stroke='#fbbf24'/>
+<text x='978' y='192' font-size='16' font-weight='700' fill='#fcd34d' letter-spacing='1'>ASK</text>
+<text x='978' y='212' font-size='14' fill='#f3dfa6'>you decide, with a one-time code</text>
+
+<rect x='958' y='274' width='250' height='58' rx='14' fill='#3f1620' stroke='#fb7185'/>
+<text x='978' y='300' font-size='16' font-weight='700' fill='#fda4af' letter-spacing='1'>DENY</text>
+<text x='978' y='320' font-size='14' fill='#f1bcc4'>refused, and written to the log</text>
+
+<text x='72' y='332' font-size='15' fill='#7d9d92'>Fails closed. Started isolated. Cannot approve itself.</text>
+</g>
+</svg>

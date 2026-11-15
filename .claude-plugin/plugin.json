@@ -1,0 +1,7 @@
+{
+  "name": "claude-code-guard",
+  "version": "0.1.0",
+  "description": "Checks that run before the agent acts, even when it never asks permission: deletions, downloads, sites, files about to run, network behaviour, and instructions hidden in outside content.",
+  "author": {"name": "LorenzoBoschi"},
+  "license": "MIT"
+}

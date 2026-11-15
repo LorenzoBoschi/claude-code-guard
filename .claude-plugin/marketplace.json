@@ -1,0 +1,11 @@
+{
+  "name": "claude-code-guard",
+  "owner": {"name": "LorenzoBoschi"},
+  "plugins": [
+    {
+      "name": "claude-code-guard",
+      "source": "./",
+      "description": "Safety checks enforced by hooks, for sessions that skip permission prompts."
+    }
+  ]
+}

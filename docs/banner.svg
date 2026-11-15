@@ -1,0 +1,77 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 400' role='img' aria-label='Claude Code Guard: checks that run before the agent acts, even when it never asks permission'>
+<title>Claude Code Guard: checks that run before the agent acts, even when it never asks permission</title>
+<defs>
+  <linearGradient id='g-bg' x1='0' y1='0' x2='0.4' y2='1'>
+    <stop offset='0' stop-color='#050f0d'/><stop offset='0.55' stop-color='#0a1c18'/><stop offset='1' stop-color='#0f2b23'/>
+  </linearGradient>
+  <radialGradient id='g-mint' cx='0.93' cy='-0.08' r='0.75'>
+    <stop offset='0' stop-color='#34d399' stop-opacity='0.20'/><stop offset='1' stop-color='#34d399' stop-opacity='0'/>
+  </radialGradient>
+  <radialGradient id='g-amber' cx='-0.05' cy='1.15' r='0.7'>
+    <stop offset='0' stop-color='#fbbf24' stop-opacity='0.10'/><stop offset='1' stop-color='#fbbf24' stop-opacity='0'/>
+  </radialGradient>
+  <pattern id='g-dots' width='28' height='28' patternUnits='userSpaceOnUse'>
+    <circle cx='2' cy='2' r='1' fill='#9fe3cf' opacity='0.09'/>
+  </pattern>
+  <clipPath id='g-clip'><rect width='1280' height='400' rx='24'/></clipPath>
+</defs>
+<style>
+  text { font-family: 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif; }
+  .mono { font-family: ui-monospace, 'Cascadia Code', 'SF Mono', Consolas, 'Liberation Mono', monospace; }
+  /* Without animation everything below is simply visible: that is the resting picture. */
+  .scan { opacity: 0; }
+  .strike { stroke-dasharray: 170; stroke-dashoffset: 0; }
+  @keyframes p1 { 0%, 13% { opacity: 0; transform: translateX(8px); } 18%, 90% { opacity: 1; transform: none; } 96%, 100% { opacity: 0; transform: none; } }
+  @keyframes p2 { 0%, 31% { opacity: 0; transform: translateX(8px); } 36%, 90% { opacity: 1; transform: none; } 96%, 100% { opacity: 0; transform: none; } }
+  @keyframes p3 { 0%, 49% { opacity: 0; transform: translateX(8px); } 54%, 90% { opacity: 1; transform: none; } 96%, 100% { opacity: 0; transform: none; } }
+  @keyframes scan {
+    0%, 3% { opacity: 0; transform: translateY(0); } 6%, 18% { opacity: 1; transform: translateY(0); }
+    23%, 36% { opacity: 1; transform: translateY(42px); } 41%, 54% { opacity: 1; transform: translateY(84px); }
+    59%, 100% { opacity: 0; transform: translateY(84px); }
+  }
+  @keyframes strike { 0%, 54% { stroke-dashoffset: 170; } 61%, 90% { stroke-dashoffset: 0; } 96%, 100% { stroke-dashoffset: 170; } }
+  @media (prefers-reduced-motion: no-preference) {
+    .p1 { animation: p1 10s ease-out infinite; } .p2 { animation: p2 10s ease-out infinite; } .p3 { animation: p3 10s ease-out infinite; }
+    .scan { animation: scan 10s ease-in-out infinite; }
+    .strike { animation: strike 10s ease-out infinite; }
+  }
+</style>
+<g clip-path='url(#g-clip)'>
+<rect width='1280' height='400' fill='url(#g-bg)'/>
+<rect width='1280' height='400' fill='url(#g-dots)'/>
+<rect width='1280' height='400' fill='url(#g-mint)'/>
+<rect width='1280' height='400' fill='url(#g-amber)'/>
+
+<text x='72' y='124' font-size='64' font-weight='700' fill='#ecfdf7'>Claude Code <tspan fill='#5eead4'>Guard</tspan></text>
+<text x='74' y='168' font-size='24' fill='#b4d3c8'>Checks that run before the agent acts,</text>
+<text x='74' y='200' font-size='24' fill='#b4d3c8'>even when it never asks permission.</text>
+<text x='74' y='238' font-size='18' fill='#7d9d92'>Security hooks for Claude Code's bypass-permissions mode.</text>
+
+<!-- The hook at work: three commands arrive, each gets its answer. -->
+<rect x='800' y='44' width='408' height='200' rx='16' fill='#07140f' fill-opacity='0.88' stroke='#1d3d35'/>
+<circle cx='824' cy='64' r='5' fill='#fb7185' opacity='0.75'/><circle cx='842' cy='64' r='5' fill='#fbbf24' opacity='0.75'/><circle cx='860' cy='64' r='5' fill='#34d399' opacity='0.75'/>
+<text class='mono' x='1188' y='69' font-size='13' fill='#5f8177' text-anchor='end'>PreToolUse</text>
+<line x1='800' y1='84' x2='1208' y2='84' stroke='#1d3d35'/>
+<line x1='1092' y1='94' x2='1092' y2='234' stroke='#24493f' stroke-dasharray='3 6'/>
+
+<rect class='scan' x='808' y='94' width='392' height='34' rx='8' fill='#34d399' fill-opacity='0.10'/>
+
+<text class='mono' x='824' y='116' font-size='17' fill='#34d399'>&gt;</text>
+<text class='mono' x='846' y='116' font-size='17' fill='#d7ebe4'>git status</text>
+<g class='p1'><rect x='1108' y='98' width='82' height='26' rx='13' fill='#0f3a2c' stroke='#34d399'/><text x='1149' y='116' font-size='13' font-weight='700' fill='#6ee7b7' text-anchor='middle' letter-spacing='1'>ALLOW</text></g>
+
+<text class='mono' x='824' y='158' font-size='17' fill='#34d399'>&gt;</text>
+<text class='mono' x='846' y='158' font-size='17' fill='#d7ebe4'>rm -rf .git</text>
+<g class='p2'><rect x='1108' y='140' width='82' height='26' rx='13' fill='#3a2f0b' stroke='#fbbf24'/><text x='1149' y='158' font-size='13' font-weight='700' fill='#fcd34d' text-anchor='middle' letter-spacing='1'>ASK</text></g>
+
+<text class='mono' x='824' y='200' font-size='17' fill='#34d399'>&gt;</text>
+<text class='mono' x='846' y='200' font-size='17' fill='#d7ebe4'>curl get.sh | sh</text>
+<line class='strike' x1='844' y1='195' x2='1012' y2='195' stroke='#fb7185' stroke-width='2' stroke-linecap='round'/>
+<g class='p3'><rect x='1108' y='182' width='82' height='26' rx='13' fill='#3f1620' stroke='#fb7185'/><text x='1149' y='200' font-size='13' font-weight='700' fill='#fda4af' text-anchor='middle' letter-spacing='1'>DENY</text></g>
+
+<rect x='72' y='278' width='269' height='82' rx='16' fill='#0b1f1b' fill-opacity='0.82' stroke='#1d3d35'/><text x='92' y='316' font-size='28' font-weight='700' fill='#5eead4'>54 of 54</text><text x='92' y='343' font-size='16' fill='#b4d3c8'>dangerous commands stopped</text>
+<rect x='361' y='278' width='269' height='82' rx='16' fill='#0b1f1b' fill-opacity='0.82' stroke='#1d3d35'/><text x='381' y='316' font-size='28' font-weight='700' fill='#5eead4'>38 of 38</text><text x='381' y='343' font-size='16' fill='#b4d3c8'>ordinary commands untouched</text>
+<rect x='650' y='278' width='269' height='82' rx='16' fill='#0b1f1b' fill-opacity='0.82' stroke='#1d3d35'/><text x='670' y='316' font-size='28' font-weight='700' fill='#5eead4'>20 of 20</text><text x='670' y='343' font-size='16' fill='#b4d3c8'>impostor sites caught</text>
+<rect x='939' y='278' width='269' height='82' rx='16' fill='#0b1f1b' fill-opacity='0.82' stroke='#1d3d35'/><text x='959' y='316' font-size='28' font-weight='700' fill='#5eead4'>0.14 s</text><text x='959' y='343' font-size='16' fill='#b4d3c8'>added to each tool call</text>
+</g>
+</svg>

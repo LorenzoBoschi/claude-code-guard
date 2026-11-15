@@ -1,0 +1,941 @@
+"""Read a shell command before it runs: what it deletes, downloads, starts or disables.
+
+The reading is deliberately pessimistic. Anything inside $( ), ( ), { } or backticks
+is read as a command of its own, and a target that cannot be worked out is a doubt.
+"""
+
+from __future__ import annotations
+
+import base64
+import fnmatch
+import glob
+import os
+import re
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import config, files, ledger, urls
+from .policy import ALLOW, ASK, DENY, Verdict
+
+DELETERS = {"rm", "rmdir", "del", "erase", "rd", "remove-item", "ri", "unlink", "shred", "srm"}
+DOWNLOADERS = {"curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod",
+               "start-bitstransfer", "bitsadmin", "aria2c"}
+SHELLS = {"sh", "bash", "zsh", "dash", "fish"}
+RUNNERS = {"python", "python3", "py", "node", "perl", "ruby", "cscript", "wscript", "java",
+           "rundll32", "regsvr32", "msiexec", "start", "start-process", "saps", "invoke-item",
+           "ii", "call", "explorer", "source", "."} | SHELLS
+PREFIXES = {"sudo", "env", "time", "nohup", "command", "exec"}
+# Commands that only read, and the filters a read is usually piped through. None of them
+# can write a file by itself; a redirection is checked separately. Tools that can write
+# from inside their own program (sed, awk, tee, xargs) are deliberately left out.
+READERS = {"cat", "type", "ls", "dir", "get-content", "gc", "get-childitem", "gci", "head", "tail", "less",
+           "more", "stat", "wc", "grep", "rg", "findstr", "select-string", "sls", "test-path", "get-item", "file",
+           "cut", "sort", "uniq", "tr", "nl", "column", "jq", "cd", "pushd", "popd", "pwd", "set-location",
+           "select-object", "select", "sort-object", "where-object", "where", "measure-object", "measure",
+           "format-table", "ft", "format-list", "fl", "out-string", "convertfrom-json", "echo", "write-output"}
+LAUNCHERS = {"start-process", "saps", "start", "ssh", "wsl", "su", "runas", "invoke-expression", "iex",
+             "invoke-command", "icm", "schtasks", "powershell", "pwsh", "eval"}
+_PS_VALUE = {"-include", "-exclude", "-filter", "-stream", "-credential", "-erroraction", "-ea",
+             "-warningaction", "-wa", "-errorvariable", "-ev"}
+_CURL_VALUE = {"-h", "--header", "-d", "--data", "--data-raw", "--data-binary", "-u", "--user",
+               "-a", "--user-agent", "-e", "--referer", "-x", "--proxy", "--request", "-f",
+               "--form", "-b", "--cookie", "-c", "--cookie-jar", "-t", "--retry", "-m",
+               "--max-time", "--connect-timeout", "-w", "--write-out", "-method", "-headers",
+               "-body", "-useragent", "-contenttype", "-timeoutsec"}
+_OUT_FLAGS = {"-o", "--output", "-outfile", "--output-document", "-destination", "--out", "-O"}
+
+_PIPE_TO_SHELL = [
+    r"\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&\n]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|python3?|node|perl|ruby|iex|invoke-expression|powershell|pwsh|cmd)\b",
+    r"\b(iex|invoke-expression)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|curl|wget)\b",
+    r"downloadstring\s*\(.*\|\s*(iex|invoke-expression)",
+    r"\b(bash|sh|zsh|source)\s+<\(\s*(curl|wget)\b",
+    r"\b(sh|bash|zsh|python3?|node)\s+-c\s+[\"']?\$\(\s*(curl|wget)\b",
+    r"\bmshta(\.exe)?\s+[\"']?(https?:|javascript:|vbscript:)",
+    r"\bregsvr32(\.exe)?\b.*/i:\s*https?://",
+    r"\bmsiexec(\.exe)?\b.*(/i|/package|-i)\s+[\"']?https?://",
+    r"\brundll32(\.exe)?\b.*https?://",
+]
+_TAMPER_DENY = [
+    (r"set-mppreference\b.*-disable", "turns off Microsoft Defender protection"),
+    (r"add-mppreference\b.*-exclusion", "adds an exclusion to Microsoft Defender"),
+    (r"netsh\s+advfirewall\s+set\b.*state\s+off", "turns off the Windows firewall"),
+    (r"set-netfirewallprofile\b.*-enabled\s+(\$?false|0)", "turns off the Windows firewall"),
+    (r"\b(sc(\.exe)?\s+(stop|delete|config)|stop-service|net\s+stop)\s+.*\b(windefend|mpssvc|sense|wscsvc)\b", "stops a Windows security service"),
+    (r"reg(\.exe)?\s+add\b.*windows defender", "changes Microsoft Defender through the registry"),
+    (r"\bvssadmin(\.exe)?\s+delete\b|\bwbadmin(\.exe)?\s+delete\b|\bwmic\s+shadowcopy\s+delete", "deletes Windows backups and shadow copies"),
+    (r"\bbcdedit(\.exe)?\s+/(set|delete)", "changes the Windows boot configuration"),
+    (r"\bwevtutil(\.exe)?\s+(cl|clear-log)\b|\bclear-eventlog\b", "erases the Windows event logs"),
+    (r"\bcipher(\.exe)?\s+/w", "wipes free disk space irrecoverably"),
+    (r"\b(format-volume|clear-disk|remove-partition|initialize-disk)\b|\bdiskpart\b|\bmkfs(\.\w+)?\b", "formats or repartitions a disk"),
+    (r"\bformat(\.com)?\s+[a-z]:", "formats a disk"),
+    (r"\bdd\b.*\bof=(/dev/|\\\\\.\\)", "writes raw data over a disk"),
+]
+_TAMPER_ASK = [
+    (r"base64\s+(-d|--decode|-D)\b[^|]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?|node|iex|invoke-expression)\b|\beval\b.*base64|frombase64string", "runs a command hidden in base64, which cannot be read before it runs"),
+    (r"set-executionpolicy\s+.*\b(unrestricted|bypass)\b", "lowers the PowerShell script execution policy"),
+    (r"\bclear-recyclebin\b", "empties the Recycle Bin, where deleted files can still be recovered"),
+    (r"\brobocopy\b.*\s/(mir|purge)\b", "mirrors a folder, deleting whatever the destination has extra"),
+    (r"\brsync\b.*\s--delete", "deletes whatever the destination has extra"),
+    (r"\bgit\b.*\bpush\b.*(\s--force\b|\s-f\b|--force-with-lease)", "overwrites history on the remote repository"),
+    (r"\bschtasks(\.exe)?\s+/create\b|\bregister-scheduledtask\b|\bnew-service\b|\bsc(\.exe)?\s+create\b", "installs something that starts by itself later"),
+    (r"(reg\s+add|new-itemproperty|set-itemproperty|sp)\b.*currentversion\\run\b", "adds a program to Windows startup"),
+]
+_INLINE_DELETE = re.compile(
+    r"rmtree|os\.(remove|unlink|rmdir|removedirs)|\.unlink\(|unlinkSync|rmSync|rmdirSync|fs\.(rm|unlink)"
+    r"|\[(System\.)?IO\.(File|Directory)\]::Delete|\.Delete\(\)|send2trash", re.I)
+_DL_CODE = re.compile(r"downloadfile|downloadstring|downloaddata|net\.webclient|urlretrieve|urlopen|requests\.get|httpclient", re.I)
+_VAR = re.compile(r"\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%", re.I)
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+_INLINE_CODE = re.compile(r"\b(python3?|py|node|perl|ruby|deno|bun)(\.exe)?\b[^|;&]*\s-(c|e|-eval|-command)\b", re.I)
+_RAW_PATTERN = 4  # the one pipe-to-shell shape that lives inside quotes: sh -c "$(curl ...)"
+# Folders any build can recreate: deleting them inside the project is routine.
+REGENERABLE = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist",
+               "build", "target", ".venv", "venv", ".next", ".cache", ".tox", "coverage", ".gradle", "out"}
+# Places and names that hold credentials. Reading them is fine; sending them out is not.
+SECRETS = re.compile(
+    r"[\\/]\.ssh[\\/]|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s\\/\"'])\.env(\.\w+)?\b|\.aws[\\/]credentials|\.npmrc|\.netrc"
+    r"|\.git-credentials|credentials\.json|\.gnupg|login data|cookies\.sqlite|[\\/]cookies\b|\bcmdkey\b|\bvaultcmd\b"
+    r"|\bprintenv\b|(get-childitem|gci|dir|ls)\s+env:|\$env:\w*(key|token|secret|passw)\w*|\.claude[\\/]\.credentials"
+    r"|\.kube[\\/]config|\.docker[\\/]config\.json|wallet\.dat", re.I)
+_SENDS = re.compile(
+    r"\bcurl\b.*(--data\S*|--form|--upload-file|-x\s*(post|put|patch)|--request\s+(post|put|patch))"
+    r"|\bwget\b.*--post-(data|file)"
+    r"|\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b.*-(method\s+(post|put|patch)|body|infile)\b"
+    r"|\b(scp|sftp|ftp|nc|ncat|netcat)\b\s|send-mailmessage|uploadfile|uploadstring|uploaddata|requests\.(post|put)"
+)
+_SENDS_CURL = re.compile(r"\bcurl\b.*\s-(d|F|T)\b")
+_SECRET_ENV = re.compile(r"\$env:\w*(key|token|secret|passw)\w*|\$\{?\w*(_KEY|_TOKEN|_SECRET|PASSWORD|PASSWD)\w*\}?", re.I)
+
+
+@dataclass
+class Context:
+    cwd: str
+    cfg: dict
+    dialect: str = "bash"            # "bash", "powershell" or "cmd"
+    verdict: Verdict = field(default_factory=Verdict)
+    download_urls: list = field(default_factory=list)
+    outputs: list = field(default_factory=list)
+    is_download: bool = False
+    depth: int = 0
+    # Shared with nested commands: "sends" data out, reads "secrets", "runs" an outside file,
+    # and "creates": folders and files the command is about to make.
+    flags: dict = field(default_factory=dict)
+    # What this session has made so far: path -> when. Deleting those loses nothing.
+    created: dict = field(default_factory=dict)
+
+
+def tokenize(cmd: str, dialect: str) -> list[list[list[str]]]:
+    """Command text -> statements -> pipeline stages -> words."""
+    statements: list = []
+    stages: list = []
+    words: list = []
+    cur: list = []
+    started = False
+    quote = None
+
+    def end_word():
+        nonlocal started
+        if started or cur:
+            words.append("".join(cur))
+        cur.clear()
+        started = False
+
+    def end_stage():
+        end_word()
+        if words:
+            stages.append(words[:])
+        words.clear()
+
+    def end_statement():
+        end_stage()
+        if stages:
+            statements.append(stages[:])
+        stages.clear()
+
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        nxt = cmd[i + 1] if i + 1 < n else ""
+        if quote:
+            if c == quote:
+                quote = None
+            elif quote == '"' and dialect == "bash" and c == "\\" and nxt in '"\\$`':
+                cur.append(nxt)
+                i += 1
+            else:
+                cur.append(c)
+        elif c in "'\"":
+            quote, started = c, True
+        elif dialect == "bash" and c == "\\" and nxt and nxt in " \t'\"\\$;&|()<>*?":
+            cur.append(nxt)
+            i += 1
+        elif dialect == "powershell" and c == "`" and nxt:
+            cur.append(nxt)
+            i += 1
+        elif c in " \t":
+            end_word()
+        elif c in ";\n\r(){}" or (c == "`" and dialect == "bash"):
+            end_statement()
+        elif c == "&":
+            if nxt == "&":
+                i += 1
+            end_statement()
+        elif c == "|":
+            if nxt == "|":
+                i += 1
+                end_statement()
+            else:
+                end_stage()
+        elif c in "<>":
+            end_word()
+            words.append(c)
+        else:
+            cur.append(c)
+        i += 1
+    end_statement()
+    return statements
+
+
+def _name(word: str) -> str:
+    base = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def expand(word: str, cwd: str) -> tuple[str, bool]:
+    """Fill in the variables that can be known now. The flag says some could not be."""
+    def sub(match):
+        name = next(g for g in match.groups() if g)
+        upper = name.upper()
+        if name == "_":
+            return match.group(0)
+        if upper in ("HOME", "USERPROFILE"):
+            return str(Path.home())
+        if upper == "PWD":
+            return cwd
+        for key, value in os.environ.items():
+            if key.upper() == upper:
+                return value
+        return match.group(0)
+
+    out = _VAR.sub(sub, word)
+    if out == "~" or out.startswith(("~/", "~\\")):
+        out = str(Path.home()) + out[1:]
+    return out, bool(re.search(r"[$`]|%\w+%", out))
+
+
+def resolve(word: str, ctx: Context) -> str:
+    if os.name == "nt" and ctx.dialect == "bash":
+        drive = re.match(r"^/([a-zA-Z])(/.*)?$", word)
+        if drive:
+            word = drive.group(1).upper() + ":" + (drive.group(2) or "/")
+        elif word == "/tmp" or word.startswith("/tmp/"):
+            word = tempfile.gettempdir() + word[4:]
+    return os.path.abspath(os.path.join(ctx.cwd, word))
+
+
+def _critical_dirs() -> list[str]:
+    if os.name == "nt":
+        names = ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "ProgramW6432")
+        found = [os.environ[n] for n in names if os.environ.get(n)]
+        drive = os.environ.get("SystemDrive", "C:")
+        return found + [drive + "\\$Recycle.Bin", drive + "\\System Volume Information"]
+    return ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/var", "/sys", "/proc",
+            "/dev", "/opt", "/System", "/Library", "/Applications", "/root"]
+
+
+def _personal_dirs() -> list[str]:
+    home = Path.home()
+    names = ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "AppData",
+             "OneDrive", ".ssh", ".gnupg", ".config", ".claude", "Library")
+    return [str(home / n) for n in names]
+
+
+def running_copy_is_protected() -> bool:
+    """Whether the folder this code runs from is itself off limits.
+
+    The installed copy always is (it lives in the state folder). A plugin copy is. The
+    folder the project is developed in is not: it is a git checkout nobody runs hooks from,
+    and the agent must be free to work on it.
+    """
+    plugin = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if plugin and ledger.within(config.ROOT, plugin):
+        return True
+    return not (config.ROOT / ".git").exists()
+
+
+def protected_reason(path: str) -> str | None:
+    """Files the agent must not change: the guard that is running, and its records."""
+    if ledger.within(path, config.install_dir()):
+        return "it is the installed copy of Claude Code Guard"
+    if ledger.within(path, config.state_dir()):
+        return "it is where Claude Code Guard keeps its records and approvals"
+    if running_copy_is_protected() and ledger.within(path, config.ROOT):
+        return "it is part of Claude Code Guard itself"
+    return None
+
+
+def _launcher_word(words: list[str]) -> int | None:
+    """Index of the word that is the guard's own command being run, if this stage runs it.
+
+    Only the program position counts. The same path as the target of a copy or an edit is
+    not a launcher, it is an attack on one.
+    """
+    if not words:
+        return None
+    first = words[0].replace("\\", "/").lower()
+    if first.endswith("/claude-code-guard.bat"):
+        return 0
+    if _name(words[0]) in ("python", "python3", "py"):
+        for index, word in enumerate(words[1:], 1):
+            if word.startswith("-"):
+                continue
+            return index if word.replace("\\", "/").lower().endswith("/hooks/command.py") else None
+    return None
+
+
+def _measure(path: str, cap: int = 20000) -> tuple[int, int]:
+    if os.path.isfile(path) or os.path.islink(path):
+        try:
+            return 1, os.path.getsize(path)
+        except OSError:
+            return 1, 0
+    count = size = 0
+    for root, _dirs, names in os.walk(path):
+        for name in names:
+            count += 1
+            try:
+                size += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+            if count >= cap:
+                return count, size
+    return count, size
+
+
+def _git(cwd: str, *args: str) -> str | None:
+    try:
+        done = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                              errors="replace", timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _recoverable(path: str, cwd: str) -> bool:
+    """True when git holds a committed copy of everything under path."""
+    out = _git(cwd, "status", "--porcelain", "--ignored", "--", path)
+    if out is None or out.strip():
+        return False
+    tracked = _git(cwd, "ls-files", "--", path)
+    return bool(tracked and tracked.strip())
+
+
+def _human(size: int) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size} bytes"
+
+
+def _born(path: str) -> float | None:
+    """When a file was created, where the system records it."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    born = getattr(stat, "st_birthtime", None)
+    return born if born is not None else (stat.st_ctime if os.name == "nt" else None)
+
+
+def _made_here(path: str, ctx: Context) -> bool:
+    """True when this session created the target, and nothing older has been moved into it."""
+    target = ledger.norm(path)
+    since = next((ts for root, ts in ctx.created.items() if ledger.within(target, root)), None)
+    if since is None:
+        return False
+    members = [path]
+    if os.path.isdir(path):
+        for root, _dirs, names in os.walk(path):
+            members += [os.path.join(root, n) for n in names]
+            if len(members) > 2000:
+                return False  # too much to vouch for
+    for member in members:
+        born = _born(member)
+        if born is not None and born < since - 2:
+            return False
+    return True
+
+
+def nothing_to_lose(path: str, ctx: Context) -> str | None:
+    """Why deleting this loses nothing, or None when it might."""
+    count, size = _measure(path)
+    if os.path.isdir(path) and not os.path.islink(path) and count == 0:
+        return "an empty folder"
+    if os.path.isfile(path) and size == 0:
+        return "an empty file"
+    if _made_here(path, ctx):
+        return f"made during this session ({count} file{'s' if count != 1 else ''}, {_human(size)})"
+    # Git can bring back what is committed, but not a repository deleted along with its history.
+    holds_history = os.path.basename(ledger.norm(path)) == ".git" or os.path.exists(os.path.join(path, ".git"))
+    if not holds_history and _recoverable(path, path if os.path.isdir(path) else os.path.dirname(path)):
+        return f"committed in git and recoverable ({count} file{'s' if count != 1 else ''}, {_human(size)})"
+    return None
+
+
+def classify_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]:
+    """The extra checks made before anything is deleted.
+
+    Certain damage is refused. A doubt is put to the user only when there is something
+    to lose: an empty folder, what this session made, and what git can restore go through.
+    """
+    level, detail = _judge_delete(path, recursive, ctx)
+    if level == ASK:
+        why = nothing_to_lose(path, ctx)
+        if why:
+            return ALLOW, f"{path}: {why}."
+    return level, detail
+
+
+def _judge_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]:
+    target = ledger.norm(path)
+    home = ledger.norm(Path.home())
+    cwd = ledger.norm(ctx.cwd)
+    if os.path.dirname(target) == target:
+        return DENY, f"{path} is the root of a disk."
+    if target == home or ledger.within(home, target):
+        return DENY, f"{path} is your home folder or contains it."
+    reason = protected_reason(path)
+    if reason:
+        return DENY, f"{path} cannot be deleted by the agent: {reason}."
+    if target != cwd and ledger.within(cwd, target):
+        return DENY, f"{path} contains the project being worked on."
+    in_temp = any(ledger.within(target, t) and target != ledger.norm(t) for t in config.temp_dirs())
+    if not in_temp:
+        for crit in _critical_dirs():
+            if ledger.within(target, crit) or ledger.within(crit, target):
+                return DENY, f"{path} is a system location ({crit})."
+        if any(target == ledger.norm(p) for p in _personal_dirs()):
+            return DENY, f"{path} is one of your personal folders, whole."
+    if not os.path.lexists(path):
+        return ALLOW, f"{path} does not exist: nothing to delete."
+    if in_temp:
+        return ALLOW, f"{path} is in the temporary folder."
+    count, size = _measure(path)
+    amount = f"{count} file{'s' if count != 1 else ''}, {_human(size)}"
+    if target == cwd:
+        return ASK, f"{path} is the whole project folder ({amount})."
+    if not ledger.within(target, cwd):
+        return ASK, f"{path} is outside the project ({amount}). It was not made by this session and git cannot restore it."
+    if os.path.basename(target) == ".git" or (recursive and os.path.isdir(os.path.join(path, ".git"))):
+        return ASK, f"{path} holds a git history ({amount}): deleting it loses every commit not pushed."
+    limits = ctx.cfg["delete"]
+    if os.path.basename(target) in {r.lower() for r in REGENERABLE} and os.path.isdir(path):
+        return ALLOW, f"{path}: {amount}, a folder the build recreates."
+    if count > limits["max_files"] or size > limits["max_bytes"]:
+        if _recoverable(path, ctx.cwd):
+            return ALLOW, f"{path}: {amount}, all committed in git and recoverable."
+        return ASK, f"{path}: {amount}, more than the limit and not all committed in git."
+    return ALLOW, f"{path}: {amount}, inside the project."
+
+
+_INSPECTIONS = {"site", "check", "verify", "status", "log"}
+
+
+def _guard_inspection(words: list[str]) -> bool:
+    """True when a stage runs one of the guard's own commands that only look: site, check, verify..."""
+    if not words:
+        return False
+    name, lows = _name(words[0]), [w.lower() for w in words[1:]]
+    if name in ("claude-code-guard", "claude-code-guard.bat"):
+        rest = lows
+    elif name in ("python", "python3", "py"):
+        if "-m" in lows and lows[lows.index("-m") + 1:lows.index("-m") + 2] == ["claude_code_guard"]:
+            rest = lows[lows.index("-m") + 2:]
+        else:
+            at = _launcher_word(words)
+            if at is None:
+                return False
+            rest = lows[at:]
+    else:
+        return False
+    return bool(rest) and rest[0] in _INSPECTIONS
+
+
+def _find_matches(root: str, patterns: list[str], cap: int = 20000) -> list[str] | None:
+    """What `find root -name pattern` would match, by name alone. None when too much to list.
+
+    Other tests find may carry (-type, -mtime, -size) only narrow the result, so matching
+    by name gives the same set or a larger one, never a smaller one.
+    """
+    wanted = [p.lower() for p in patterns]
+    found: list[str] = []
+    seen = 0
+    for folder, dirs, names in os.walk(root):
+        for name in list(dirs) + names:
+            seen += 1
+            if seen > cap:
+                return None
+            if any(fnmatch.fnmatch(name.lower(), p) for p in wanted):
+                found.append(os.path.join(folder, name))
+                if name in dirs:
+                    dirs.remove(name)  # the whole folder goes: no need to look inside
+    return found
+
+
+def _find_delete(args: list[str], ctx: Context) -> None:
+    """`find ... -delete` or `-exec rm`: judged by what it would match, not by where it starts.
+
+    `find . -name __pycache__ -exec rm -rf {} +` starts at the project and removes a few
+    cache folders. A sweep that starts somewhere nothing may be deleted from is refused
+    whatever it is looking for.
+    """
+    roots: list[str] = []
+    for word in args:
+        if word.startswith("-") or word in ("(", "!"):
+            break
+        roots.append(word)
+    patterns = [args[i + 1] for i, a in enumerate(args[:-1]) if a.lower() in ("-name", "-iname")]
+    for raw in roots or ["."]:
+        text, dynamic = expand(raw, ctx.cwd)
+        if dynamic:
+            ctx.verdict.add(ASK, "delete", f"find starts from {raw!r}, which is only known when the command runs.")
+            continue
+        root = resolve(text, ctx)
+        level, detail = _judge_delete(root, True, ctx)
+        matches = _find_matches(root, patterns) if patterns and level != DENY else None
+        if matches is None:
+            stricter = level if level == DENY else ASK
+            ctx.verdict.add(stricter, "delete", "find deletes whatever it matches under " + detail)
+            continue
+        if not matches:
+            continue  # nothing by that name: nothing goes
+        judged = [classify_delete(match, True, ctx) for match in matches[:500]]
+        worst = max(judged, key=lambda item: [ALLOW, ASK, DENY].index(item[0]))
+        ctx.verdict.add(worst[0], "delete", f"find would delete {len(matches)} items named {', '.join(patterns)}. " + worst[1])
+
+
+def _note_created(args: list[str], ctx: Context) -> None:
+    """Remember what mkdir / New-Item is about to make, so removing it later is not a doubt."""
+    skip = False
+    for word in args:
+        low = word.lower()
+        if skip:
+            skip = False
+            continue
+        if low in ("-itemtype", "-type", "-value", "-m", "--mode", "-erroraction", "-ea"):
+            skip = True
+            continue
+        if low.startswith("-") or word in ("<", ">"):
+            continue
+        for part in filter(None, word.split(",")):
+            text, dynamic = expand(part, ctx.cwd)
+            if dynamic:
+                continue
+            top = resolve(text, ctx)
+            if os.path.lexists(top):
+                continue
+            # `mkdir -p a/b/c` makes a and a/b too: remember the highest folder that is new.
+            while os.path.dirname(top) != top and not os.path.lexists(os.path.dirname(top)):
+                top = os.path.dirname(top)
+            ctx.flags.setdefault("creates", []).append(top)
+
+
+def _delete(name: str, args: list[str], ctx: Context) -> None:
+    ps_style = ctx.dialect != "bash" or name in ("remove-item", "ri")
+    if name == "rmdir" and ctx.dialect == "bash":
+        return  # removes empty folders only
+    recursive = False
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        word = args[i]
+        low = word.lower()
+        if word in ("<", ">"):
+            i += 2
+            continue
+        if low == "--":
+            targets += args[i + 1:]
+            break
+        if ctx.dialect != "bash" and re.fullmatch(r"/[a-z]", low):
+            recursive = recursive or low == "/s"
+        elif low.startswith("-") and len(low) > 1:
+            if low == "-whatif" or low == "--dry-run":
+                return
+            if ps_style and low in ("-path", "-literalpath", "-lp", "-pspath") and i + 1 < len(args):
+                targets += [t for t in args[i + 1].split(",") if t]
+                i += 2
+                continue
+            if ps_style and low in _PS_VALUE:
+                i += 2
+                continue
+            if low == "--recursive" or low.startswith("-r") or (
+                re.fullmatch(r"-[a-z]{1,3}", low) and "r" in low
+            ):
+                recursive = True
+        else:
+            targets += [t for t in word.split(",") if t] if ps_style else [word]
+        i += 1
+    if name in ("rd", "rmdir") and ctx.dialect == "cmd":
+        recursive = recursive  # rd without /s removes empty folders only
+    if not targets:
+        ctx.verdict.add(ASK, "delete", f"'{name}' deletes something that cannot be worked out before it runs.")
+        return
+    for raw in targets:
+        text, dynamic = expand(raw, ctx.cwd)
+        if dynamic:
+            ctx.verdict.add(ASK, "delete", f"The target {raw!r} is only known when the command runs, so it cannot be checked.")
+            continue
+        if text in ("/dev/null", "nul", "NUL"):
+            continue
+        full = resolve(text, ctx)
+        if re.search(r"[*?\[]", text):
+            last = text.replace("\\", "/").rsplit("/", 1)[-1]
+            base = os.path.dirname(full)
+            if last in ("*", ".*", "*.*", "**"):
+                level, detail = classify_delete(base, True, ctx)
+                ctx.verdict.add(level, "delete", "Everything in " + detail)
+                continue
+            matches = glob.glob(full)[:500]
+            if not matches:
+                level, detail = classify_delete(base, False, ctx)
+                if level == DENY:
+                    ctx.verdict.add(level, "delete", f"Pattern {raw!r} in a protected place. " + detail)
+                continue
+            worst = Verdict()
+            for match in matches:
+                level, detail = classify_delete(match, recursive, ctx)
+                worst.add(level, "delete", detail)
+            top = max(worst.findings, key=lambda f: {ALLOW: 0, ASK: 1, DENY: 2}[f.level])
+            ctx.verdict.add(top.level, "delete", f"{raw!r} matches {len(matches)} items. " + top.detail)
+            continue
+        level, detail = classify_delete(full, recursive, ctx)
+        ctx.verdict.add(level, "delete", detail)
+
+
+def _git_destructive(args: list[str], ctx: Context) -> None:
+    cwd = ctx.cwd
+    rest = list(args)
+    while rest and rest[0].startswith("-"):
+        if rest[0] in ("-C", "-c", "--git-dir", "--work-tree") and len(rest) > 1:
+            if rest[0] == "-C":
+                cwd = os.path.abspath(os.path.join(cwd, expand(rest[1], cwd)[0]))
+            rest = rest[2:]
+        else:
+            rest = rest[1:]
+    if not rest:
+        return
+    sub, flags = rest[0].lower(), [a for a in rest[1:] if a.startswith("-")]
+    if sub == "clean" and not any(f in ("-n", "--dry-run") or (re.fullmatch(r"-[a-zA-Z]+", f) and "n" in f) for f in flags):
+        extra = ["-x"] if any(re.fullmatch(r"-[a-zA-Z]+", f) and "x" in f for f in flags) else []
+        out = _git(cwd, "clean", "-n", "-d", *extra)
+        lines = [ln for ln in (out or "").splitlines() if ln.strip()]
+        if out is None or lines:
+            sample = ", ".join(ln.replace("Would remove ", "") for ln in lines[:5])
+            ctx.verdict.add(ASK, "delete", f"git clean would permanently delete {len(lines) or 'some'} untracked items ({sample}). They are in no commit.")
+    elif (sub == "reset" and "--hard" in flags) or (sub in ("checkout", "restore") and any(a in (".", "--", ":/") for a in rest[1:])):
+        out = _git(cwd, "status", "--porcelain")
+        changed = [ln for ln in (out or "").splitlines() if ln.strip() and not ln.startswith("??")]
+        if out is None or changed:
+            ctx.verdict.add(ASK, "delete", f"git {sub} would discard uncommitted changes in {len(changed) or 'some'} files. They cannot be recovered.")
+    elif sub == "stash" and len(rest) > 1 and rest[1] in ("drop", "clear"):
+        ctx.verdict.add(ASK, "delete", "git stash drop/clear throws away saved work.")
+
+
+def _should_gate(path: str, ctx: Context) -> bool:
+    entry = ledger.file_entry(path)
+    if entry is not None or files.motw(path) is not None:
+        return True
+    ext = Path(path).suffix.lower()
+    binary = ext in files.EXEC_BINARY or files.sniff(path) == "pe"
+    if not binary or ledger.within(path, ctx.cwd):
+        return False
+    in_temp = any(ledger.within(path, t) for t in config.temp_dirs())
+    return in_temp or not any(ledger.within(path, c) for c in _critical_dirs())
+
+
+def gate_execution(path: str, ctx: Context) -> None:
+    """Before a file runs: if it came from outside, it must pass verification."""
+    entry = ledger.file_entry(path) or {}
+    if entry.get("status") == "quarantined":
+        ctx.verdict.add(DENY, "quarantined", f"{path} was stopped by the network watch and is quarantined. {entry.get('why', '')}")
+        return
+    if not _should_gate(path, ctx):
+        return
+    ctx.flags["runs"] = True
+    verdict, report = files.verify(path, ctx.cfg)
+    ledger.audit("verify", path=path, level=verdict.level, sha256=report.get("sha256"))
+    if verdict.level == ALLOW:
+        # Verified is not the same as vouched for. A program that arrived from outside and
+        # that no trusted publisher signed may run, but only where its connections are watched.
+        sig = report.get("signature") or {}
+        vouched = sig.get("status") == "Valid" and sig.get("publisher") in ctx.cfg["trusted_publishers"]
+        outside = bool(entry) or files.motw(path) is not None
+        binary = Path(path).suffix.lower() in files.EXEC_BINARY or files.sniff(path) in ("pe", "elf", "macho")
+        if outside and binary and not vouched and not ctx.flags.get("watched"):
+            ctx.verdict.add(DENY, "needs-network-watch", f"{path} came from outside and no trusted publisher signed it. Start it under the network watch instead:  claude-code-guard run -- <the same command>")
+        return
+    ctx.verdict.add(verdict.level, "run-file", f"{path} did not pass verification (SHA-256 {report.get('sha256', '?')}).")
+    ctx.verdict.extend(Verdict([f for f in verdict.findings if f.level != ALLOW]))
+
+
+def _candidates(name: str, words: list[str]) -> list[str]:
+    """The words of a stage that may be files about to run."""
+    found = []
+    first = words[0]
+    if re.search(r"[\\/]", first) or first.startswith(".") or Path(first).suffix.lower() in files.EXEC_BINARY | files.EXEC_SCRIPT:
+        found.append(first)
+    if name in RUNNERS or name in ("powershell", "pwsh"):
+        args = words[1:]
+        for i, word in enumerate(args):
+            low = word.lower()
+            if low in ("-file", "-filepath", "-jar", "/i", "/package", "-i") and i + 1 < len(args):
+                found.append(args[i + 1])
+                break
+            if not word.startswith(("-", "/")) or (word.startswith("/") and len(word) > 3):
+                found.append(word.split(",")[0] if name == "rundll32" else word)
+                break
+    return found
+
+
+def _download(name: str, words: list[str], ctx: Context) -> None:
+    ctx.is_download = True
+    args = words[1:]
+    i = 0
+    while i < len(args):
+        word = args[i]
+        low = word.lower()
+        if (word in _OUT_FLAGS or low in _OUT_FLAGS) and word != "-O" or (word == "-O" and name == "wget"):
+            if i + 1 < len(args):
+                ctx.outputs.append(resolve(expand(args[i + 1], ctx.cwd)[0], ctx))
+            i += 2
+            continue
+        if low in _CURL_VALUE or low == "-x":
+            i += 2
+            continue
+        if not word.startswith("-") and "://" not in word and name in ("curl", "wget", "aria2c") \
+                and re.match(r"^[\w.-]+\.[a-zA-Z]{2,}([/:]|$)", word) and word not in ("<", ">"):
+            ctx.download_urls.append("http://" + word)
+        i += 1
+
+
+def _stage(words: list[str], ctx: Context) -> None:
+    while words and (_name(words[0]) in PREFIXES or re.fullmatch(r"\w+=\S*", words[0])):
+        words = words[1:]
+    if words and _name(words[0]) == "xargs":  # the real command follows xargs and its options
+        words = words[1:]
+        while words and words[0].startswith("-"):
+            words = words[2:] if words[0] in ("-I", "-n", "-P", "-d", "-L", "-s", "-E") else words[1:]
+    if not words:
+        return
+    name = _name(words[0])
+    args = words[1:]
+    lows = [a.lower() for a in args]
+
+    # Rules about what a command IS are matched on the command a stage starts with, with
+    # the quotes removed. A quoted registry path is still caught; a commit message that
+    # merely mentions the same words is not.
+    text = " ".join([name] + lows)
+    for pattern, what in _TAMPER_DENY:
+        if re.match(f"(?:{pattern})", text):
+            ctx.verdict.add(DENY, "system-tampering", f"This {what}.")
+    for pattern, what in _TAMPER_ASK[1:]:
+        if re.match(f"(?:{pattern})", text):
+            ctx.verdict.add(ASK, "risky-change", f"This {what}.")
+
+    # `claude-code-guard run -- program`: the program is read like any other, and marked as watched.
+    by_python = name in ("python", "python3", "py") and (
+        lows[:2] == ["-m", "claude_code_guard"] or any(a.replace("\\", "/").endswith("hooks/command.py") for a in lows[:3]))
+    if (name in ("claude-code-guard", "claude-code-guard.bat") or by_python) and "run" in lows:
+        rest = args[lows.index("run") + 1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] == "--allow-port" else rest[1:]
+        if rest:
+            ctx.flags["watched"] = True
+            try:
+                _stage(rest, ctx)
+            finally:
+                ctx.flags["watched"] = False
+        return
+
+    # A shell inside the shell: read the inner command too.
+    if ctx.depth < 4:
+        inner, dialect = None, ctx.dialect
+        if name == "cmd" and any(a in ("/c", "/k") for a in lows):
+            at = next(i for i, a in enumerate(lows) if a in ("/c", "/k"))
+            inner, dialect = " ".join(args[at + 1:]), "cmd"
+        elif name in ("powershell", "pwsh"):
+            for i, low in enumerate(lows):
+                if low in ("-encodedcommand", "-enc", "-e", "-ec", "-en", "-enco") and i + 1 < len(args):
+                    try:
+                        inner = base64.b64decode(args[i + 1] + "==").decode("utf-16-le")
+                    except (ValueError, UnicodeDecodeError):
+                        ctx.verdict.add(DENY, "obfuscation", "An encoded PowerShell command that cannot be decoded.")
+                        return
+                    ctx.verdict.add(ASK, "obfuscation", f"The command is hidden in base64. Decoded: {inner[:200]}")
+                    dialect = "powershell"
+                    break
+                if low in ("-command", "-c") and i + 1 < len(args):
+                    inner, dialect = " ".join(args[i + 1:]), "powershell"
+                    break
+        elif name in SHELLS | {"wsl"} and "-c" in lows:
+            inner, dialect = " ".join(args[lows.index("-c") + 1:]), "bash"
+        if inner is not None:
+            sub = Context(ctx.cwd, ctx.cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created)
+            _analyze(inner, sub)
+            ctx.is_download = ctx.is_download or sub.is_download
+            return
+
+    # Launchers carry another command in a quoted argument: read that one too.
+    if name in LAUNCHERS and ctx.depth < 4:
+        dialect = "bash" if name in ("ssh", "wsl", "su", "eval") else "powershell"
+        for arg in args:
+            for part in arg.split(",") if dialect == "powershell" else [arg]:
+                if re.search(r"\s", part.strip()):
+                    sub = Context(ctx.cwd, ctx.cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created)
+                    _analyze(part.strip(), sub)
+                    ctx.is_download = ctx.is_download or sub.is_download
+
+    if name in ("mkdir", "md", "new-item", "ni"):
+        _note_created(args, ctx)
+    if name in DELETERS:
+        _delete(name, args, ctx)
+        return
+    if name == "git":
+        _git_destructive(args, ctx)
+    if name == "find" and ("-delete" in lows or any(_name(a) == "rm" for a in args)):
+        _find_delete(args, ctx)
+    if name in DOWNLOADERS or (name == "certutil" and any("urlcache" in a for a in lows)):
+        _download(name, words, ctx)
+    if name == "git" and "clone" in lows:
+        ctx.is_download = True
+
+    declared = {ledger.norm(o) for o in ctx.outputs}
+    for raw in _candidates(name, words):
+        text, dynamic = expand(raw, ctx.cwd)
+        if dynamic:
+            continue
+        full = resolve(text, ctx)
+        if os.path.isfile(full):
+            gate_execution(full, ctx)
+        elif ledger.norm(full) in declared or (ctx.is_download and (
+                raw.startswith(("./", ".\\")) or Path(full).suffix.lower() in files.EXEC_BINARY | files.EXEC_SCRIPT)):
+            ctx.verdict.add(DENY, "run-before-verify", f"{raw} is downloaded and started by the same command, so it cannot be verified in between. Download it, verify it, then run it.")
+
+
+def _analyze(command: str, ctx: Context) -> None:
+    raw = command.replace("\r", " ").replace("\n", " ")
+    # Text inside quotes is an argument, not a command: `grep "curl | sh" notes.md` runs
+    # nothing. Quoted text that IS a command (bash -c "...", Start-Process ... "...") is
+    # read separately, unquoted, when its launcher is met below.
+    flat = _QUOTED.sub(lambda m: m.group(0)[0] * 2, raw)
+    low = flat.lower()
+    inline = bool(_INLINE_CODE.search(raw))
+    for index, pattern in enumerate(_PIPE_TO_SHELL):
+        if re.search(pattern, raw.lower() if index == _RAW_PATTERN else low):
+            ctx.verdict.add(DENY, "run-from-internet", "Code from the internet goes straight into an interpreter, unseen. Save it to a file, read and verify it, then run it.")
+            break
+    if re.search(_TAMPER_ASK[0][0], raw.lower()):  # base64 hides inside quotes by nature
+        ctx.verdict.add(ASK, "risky-change", f"This {_TAMPER_ASK[0][1]}.")
+    if _INLINE_DELETE.search(raw if inline else flat):
+        ctx.verdict.add(ASK, "delete", "Code written on the command line deletes files; what it deletes cannot be checked from here.")
+    if _DL_CODE.search(raw if inline else flat):
+        ctx.is_download = True
+    if SECRETS.search(raw):
+        ctx.flags["secrets"] = True
+    if _SENDS.search(low) or _SENDS_CURL.search(flat) or (inline and _SENDS.search(raw.lower())):
+        ctx.flags["sends"] = True
+
+    # A path is a path whether quoted or not, so these read the raw text.
+    def flatten(text: str) -> str:
+        return re.sub(r"/+", "/", text.lower().replace("\\", "/"))
+
+    state = flatten(ledger.norm(config.state_dir()))
+    mentions = flatten(raw)
+    statements = [[stage for stage in stages if stage] for stages in tokenize(command, ctx.dialect)]
+    stages_all = [stage for stages in statements for stage in stages]
+    firsts = {_name(stage[0]) for stage in stages_all}
+    read_only = firsts <= READERS and ">" not in flat
+    running = flatten(ledger.norm(config.ROOT)) if running_copy_is_protected() else None
+
+    def names_guard(text: str) -> bool:
+        # By full path, by ~ or $HOME, or relatively from the folder above it.
+        return bool(state in text or re.search(r"(?:^|[\s/=:,'\"])\.claude-code-guard(?![\w.-])", text)
+                    or (running and running in text))
+
+    # Judged one statement at a time: `tail <log> | cut -c1-80; git status` only reads the
+    # guard's folder, whatever else the line goes on to do. A statement that names the
+    # folder must be made of readers alone, with no redirection. And once a statement has
+    # moved into the folder (cd), every later one is held to the same rule, because from
+    # there a bare `ledger.json` is the ledger.
+    inside = ledger.within(ctx.cwd, config.state_dir())
+    reaches = False
+    for stages in statements:
+        # The guard's own command, where it is the program being run, is not a mention:
+        # `python -I <installed copy>/hooks/command.py verify x` names the protected folder
+        # only to start the guard, which is the one thing the agent is meant to do there.
+        text = flatten(" ".join(" ".join(w for i, w in enumerate(stage) if i != _launcher_word(stage)) for stage in stages))
+        named = names_guard(text)
+        plain_read = all(_name(stage[0]) in READERS and ">" not in stage for stage in stages)
+        if (named or inside) and not plain_read:
+            reaches = True
+        if named and any(_name(stage[0]) in ("cd", "pushd", "set-location", "sl", "chdir") for stage in stages):
+            inside = True
+    # The command under any of its spellings: on PATH, the .bat, `python -m`, or the launcher by path.
+    if re.search(r"(\bclaude[-_]code[-_]guard(\.bat)?|hooks/command\.py)[\"']?\s+(approve|unquarantine|untaint|install|uninstall)\b", mentions):
+        ctx.verdict.add(DENY, "self-protection", "Approvals are given by the user, in the user's own terminal. The agent cannot approve its own actions.")
+    elif re.search(r"claude_code_guard_home\b", mentions) and not read_only:
+        ctx.verdict.add(DENY, "self-protection", "CLAUDE_CODE_GUARD_HOME decides where Claude Code Guard keeps its records. The agent cannot set it.")
+    elif reaches:
+        ctx.verdict.add(DENY, "self-protection", "The command reaches into the folder where Claude Code Guard keeps its installed copy, records and approvals with something other than a plain read.")
+    if re.search(r"\.claude/(settings(\.local)?\.json|plugins/)", mentions) and not read_only:
+        ctx.verdict.add(ASK, "self-protection", "The command touches Claude Code settings, where the safety hooks are switched on, with something other than a plain read.")
+
+    for stages in tokenize(command, ctx.dialect):
+        for words in stages:
+            try:
+                _stage(words, ctx)
+            except RecursionError:
+                ctx.verdict.add(ASK, "unreadable", "The command is nested too deeply to read.")
+
+
+def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: dict | None = None) -> Context:
+    """Read one command. The verdict and what it would download are in the returned context.
+
+    `created` is what the session has made so far (path -> when), as the hook remembers it.
+    """
+    ctx = Context(cwd=cwd, cfg=cfg, dialect=dialect, created=created or {})
+    _analyze(command, ctx)
+    # An address handed to the guard's own `site` or `check` is being asked about, not
+    # visited: stopping that command would stop the agent from asking in the first place.
+    asked_about = {url for stages in tokenize(command, dialect) for words in stages
+                   if _guard_inspection(words) for url in urls.extract_urls(" ".join(words))}
+    found = [url for url in urls.extract_urls(command) + ctx.download_urls if url not in asked_about]
+    hosts_seen = set()
+    for url in found:
+        purpose = "download" if ctx.is_download else "browse"
+        key = (url.split("/")[2] if "://" in url else url, purpose)
+        if key in hosts_seen:
+            continue
+        hosts_seen.add(key)
+        result = urls.check_url(url, cfg, purpose)
+        ctx.verdict.extend(Verdict([f for f in result.findings if f.level != ALLOW]))
+    ctx.download_urls = list(dict.fromkeys(found))
+    if ctx.flags.get("sends"):
+        hosts = [urls.urlsplit(u).hostname or "" for u in found]
+        unknown = any(h and not urls.is_trusted(h, cfg) for h in hosts) or not hosts
+        # A key file leaving the PC is one thing; calling an API with its own token from the
+        # environment is everyday work. They are judged differently.
+        from_file = bool(SECRETS.search(_SECRET_ENV.sub("", command)))
+        from_env = bool(_SECRET_ENV.search(command))
+        if from_file and unknown:
+            ctx.verdict.add(DENY, "exfiltration", "The command reads stored credentials and sends data to an address that is not a known site.")
+        elif from_file:
+            ctx.verdict.add(ASK, "exfiltration", "The command reads stored credentials and sends data out in the same step.")
+        elif from_env and unknown:
+            ctx.verdict.add(ASK, "exfiltration", "The command sends a token from the environment to an address that is not a known site. If it is that service's own API, add it to trusted_domains.")
+    if _SECRET_ENV.search(command):
+        ctx.flags["secrets"] = True
+    return ctx
