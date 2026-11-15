@@ -113,6 +113,7 @@ def pre_tool(event: dict, cfg: dict) -> tuple[Verdict, dict]:
         ctx = shell.analyze(command, cwd, cfg, "bash" if tool == "Bash" else "powershell", session["created"])
         verdict.extend(ctx.verdict)
         info["creates"] = ctx.flags.get("creates", [])
+        info["gated"] = ctx.flags.get("gated", [])
         targets = _hosts(" ".join(ctx.download_urls))
         if ctx.is_download:
             risky.append("downloads a file")
@@ -303,6 +304,11 @@ def handle(event: dict) -> dict | None:
     if name == "PreToolUse":
         verdict, info = pre_tool(event, cfg)
         answer = _decide(verdict, event, cfg)
+        if answer is None and verdict.level == ASK:
+            # The user said yes, in the window or with a code. For a file about to run, that
+            # answer holds for exactly that file from now on.
+            for path, digest in info.get("gated") or []:
+                ledger.record_file(path, status="approved", sha256=digest)
         if answer is None and (info.get("download") or info.get("creates")):
             data = ledger.load()
             if info.get("download"):

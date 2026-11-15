@@ -74,7 +74,12 @@ def _impostor(host: str, cfg: dict, verdict: Verdict) -> None:
     reg = registrable(host)
     name = reg.split(".")[0]
     tokens = set(re.split(r"[.\-]", host))
-    for official in list(cfg["trusted_domains"]) + list(cfg["brands"]):
+    known = list(cfg["trusted_domains"]) + list(cfg["brands"])
+    if reg in known:
+        return  # one of the real ones, whichever of a brand's several addresses it is
+    if host.rsplit(".", 1)[-1] in {d.split(".")[0] for d in known if len(d.split(".")[0]) >= 5}:
+        return  # an ending only that brand can register under: antigravity.google, azure.microsoft
+    for official in known:
         brand = official.split(".")[0]
         if len(brand) < 5 or reg == official:
             continue
@@ -101,12 +106,12 @@ def check_url(url: str, cfg: dict, purpose: str = "browse", online: bool | None 
         host = (parts.hostname or "").lower()
         port = parts.port
     except ValueError:
-        return verdict.add(DENY, "malformed-url", f"{url!r} cannot be parsed as an address.")
+        return verdict  # not an address at all (a pattern, a fragment): nothing can be fetched from it
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https", "ftp"):
         return verdict
     if not host:
-        return verdict.add(DENY, "malformed-url", f"{url!r} has no host.")
+        return verdict
     if parts.username is not None:
         verdict.add(DENY, "hidden-host", f"The text before '@' in {url!r} is a disguise: the real destination is {host}.")
 

@@ -47,7 +47,6 @@ _CURL_VALUE = {"-h", "--header", "-d", "--data", "--data-raw", "--data-binary", 
 _OUT_FLAGS = {"-o", "--output", "-outfile", "--output-document", "-destination", "--out", "-O"}
 
 _PIPE_TO_SHELL = [
-    r"\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&\n]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|python3?|node|perl|ruby|iex|invoke-expression|powershell|pwsh|cmd)\b",
     r"\b(iex|invoke-expression)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|curl|wget)\b",
     r"downloadstring\s*\(.*\|\s*(iex|invoke-expression)",
     r"\b(bash|sh|zsh|source)\s+<\(\s*(curl|wget)\b",
@@ -91,9 +90,14 @@ _ASSIGNS = re.compile(r"(?:^|[\s;&|(])([A-Za-z_]\w*)=|\$(?:env:)?(\w+)\s*=(?!=)|
 _TEMP_ASSIGN = re.compile(
     r"(?:^|[\s;&|(])([A-Za-z_]\w*)=[\"']?(?:\$\(\s*mktemp\b[^)]*\)|`\s*mktemp\b[^`]*`)"
     r"|\$(\w+)\s*=\s*(?:New-TemporaryFile\b|\[(?:System\.)?IO\.Path\]::GetTempFileName\(\))", re.I)
+_LITERAL_ASSIGN = re.compile(
+    r"""(?:^|[\s;&|(])([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|([^\s;&|()"'`]+))(?=$|[\s;&|)])"""
+    r"""|\$(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_JOIN_PATH = re.compile(
+    r"""\(?\s*\bJoin-Path\s+(?:-Path\s+)?("[^"]*"|'[^']*'|[^\s()|;]+)\s+(?:-ChildPath\s+)?("[^"]*"|'[^']*'|[^\s()|;]+)\s*\)?""", re.I)
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 _INLINE_CODE = re.compile(r"\b(python3?|py|node|perl|ruby|deno|bun)(\.exe)?\b[^|;&]*\s-(c|e|-eval|-command)\b", re.I)
-_RAW_PATTERN = 4  # the one pipe-to-shell shape that lives inside quotes: sh -c "$(curl ...)"
+_RAW_PATTERN = 3  # the one pipe-to-shell shape that lives inside quotes: sh -c "$(curl ...)"
 # Folders any build can recreate: deleting them inside the project is routine.
 REGENERABLE = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist",
                "build", "target", ".venv", "venv", ".next", ".cache", ".tox", "coverage", ".gradle", "out"}
@@ -128,6 +132,8 @@ class Context:
     flags: dict = field(default_factory=dict)
     # What this session has made so far: path -> when. Deleting those loses nothing.
     created: dict = field(default_factory=dict)
+    # Where the work is. `cwd` moves when the command says `cd`; the project does not.
+    project: str = ""
 
 
 def tokenize(cmd: str, dialect: str) -> list[list[list[str]]]:
@@ -214,16 +220,23 @@ def _name(word: str) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
-def expand(word: str, cwd: str, shadow=()) -> tuple[str, bool]:
+def expand(word: str, cwd: str, shadow=(), values=None) -> tuple[str, bool]:
     """Fill in the variables that can be known now. The flag says some could not be.
 
-    `shadow` holds the names the command itself assigns. Those are left alone: after
-    `TEMP=/somewhere/else`, $TEMP is no longer what the system says it is.
+    `values` holds what the command itself assigns, once, to something written out:
+    after `S="/some/folder"`, $S is that folder. `shadow` holds every name the command
+    assigns: one that is not in `values` is left alone, because after
+    `TEMP=$(something)`, $TEMP is no longer what the system says it is.
     """
     def sub(match):
         name = next(g for g in match.groups() if g)
         upper = name.upper()
-        if name == "_" or upper in shadow:
+        if name == "_":
+            return match.group(0)
+        if values and upper in values:
+            rest = {k: v for k, v in values.items() if k != upper}
+            return expand(values[upper], cwd, shadow, rest)[0]
+        if upper in shadow:
             return match.group(0)
         if upper in ("HOME", "USERPROFILE"):
             return str(Path.home())
@@ -417,7 +430,7 @@ def classify_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]
 def _judge_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]:
     target = ledger.norm(path)
     home = ledger.norm(Path.home())
-    cwd = ledger.norm(ctx.cwd)
+    cwd = ledger.norm(ctx.project or ctx.cwd)
     if os.path.dirname(target) == target:
         return DENY, f"{path} is the root of a disk."
     if target == home or ledger.within(home, target):
@@ -450,7 +463,7 @@ def _judge_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]:
     if os.path.basename(target) in {r.lower() for r in REGENERABLE} and os.path.isdir(path):
         return ALLOW, f"{path}: {amount}, a folder the build recreates."
     if count > limits["max_files"] or size > limits["max_bytes"]:
-        if _recoverable(path, ctx.cwd):
+        if _recoverable(path, ctx.project or ctx.cwd):
             return ALLOW, f"{path}: {amount}, all committed in git and recoverable."
         return ASK, f"{path}: {amount}, more than the limit and not all committed in git."
     return ALLOW, f"{path}: {amount}, inside the project."
@@ -528,7 +541,7 @@ def _find_delete(args: list[str], ctx: Context) -> None:
         roots.append(word)
     patterns = [args[i + 1] for i, a in enumerate(args[:-1]) if a.lower() in ("-name", "-iname")]
     for raw in roots or ["."]:
-        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()))
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
         if dynamic:
             ctx.verdict.add(ASK, "delete", f"find starts from {raw!r}, which is only known when the command runs.")
             continue
@@ -560,7 +573,7 @@ def _note_created(args: list[str], ctx: Context) -> None:
         if low.startswith("-") or word in ("<", ">"):
             continue
         for part in filter(None, word.split(",")):
-            text, dynamic = expand(part, ctx.cwd, ctx.flags.get("assigned", ()))
+            text, dynamic = expand(part, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
             if dynamic:
                 continue
             top = resolve(text, ctx)
@@ -609,19 +622,43 @@ def _delete(name: str, args: list[str], ctx: Context) -> None:
         i += 1
     if name in ("rd", "rmdir") and ctx.dialect == "cmd":
         recursive = recursive  # rd without /s removes empty folders only
+    # `Get-ChildItem x | ForEach-Object { Remove-Item $_.FullName }`: $_ is what was listed.
+    piped = ctx.flags.get("last_listing")
+    if piped and piped[0] == "paths" and any(re.fullmatch(r"(?i)\$(_|psitem)(\.\w+)?", t) for t in targets):
+        targets = [t for t in targets if not re.fullmatch(r"(?i)\$(_|psitem)(\.\w+)?", t)] + list(piped[1])
+        recursive = True
+    listing = ctx.flags.get("listing")
+    if not targets and listing and listing[0] == "find":
+        _find_delete(listing[1], ctx)  # find ... | xargs rm: judged by what find matches
+        return
+    if not targets and listing:
+        targets, recursive = list(listing[1]), True  # ls x | xargs rm, Get-ChildItem x | Remove-Item
     if not targets:
         ctx.verdict.add(ASK, "delete", f"'{name}' deletes something that cannot be worked out before it runs.")
         return
     for raw in targets:
-        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()))
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
         if dynamic:
             made = re.fullmatch(r"\$\{?(\w+)\}?((?:/[\w.-]+)*)/?", raw)
             if made and made.group(1).upper() in ctx.flags.get("temp_vars", ()) and ".." not in raw:
                 ctx.verdict.add(ALLOW, "delete", f"{raw} is a temporary folder this same command creates.")
                 continue
+            # Partly known: `$dir\frames-$k` is somewhere under $dir. If deleting all of
+            # that folder would be fine, deleting a part of it is.
+            known = re.split(r"[$`%]", text, maxsplit=1)[0]
+            if re.search(r"[\\/]", known) and ".." not in text and not ctx.flags.get("cwd_unknown"):
+                parent = re.split(r"[\\/](?=[^\\/]*$)", known)[0]
+                if parent and not parent.endswith(":"):
+                    level, detail = classify_delete(resolve(parent, ctx), True, ctx)
+                    if level == ALLOW:
+                        ctx.verdict.add(ALLOW, "delete", f"{raw} is somewhere under {detail}")
+                        continue
             ctx.verdict.add(ASK, "delete", f"The target {raw!r} is only known when the command runs, so it cannot be checked.")
             continue
         if text in ("/dev/null", "nul", "NUL"):
+            continue
+        if ctx.flags.get("cwd_unknown") and not re.match(r"^([A-Za-z]:[\\/]|[\\/]|~)", text):
+            ctx.verdict.add(ASK, "delete", f"{raw!r} is relative to a folder the command moves into, known only when it runs.")
             continue
         full = resolve(text, ctx)
         if re.search(r"[*?\[]", text):
@@ -683,7 +720,7 @@ def _should_gate(path: str, ctx: Context) -> bool:
         return True
     ext = Path(path).suffix.lower()
     binary = ext in files.EXEC_BINARY or files.sniff(path) == "pe"
-    if not binary or ledger.within(path, ctx.cwd):
+    if not binary or ledger.within(path, ctx.project or ctx.cwd):
         return False
     in_temp = any(ledger.within(path, t) for t in config.temp_dirs())
     return in_temp or not any(ledger.within(path, c) for c in _critical_dirs())
@@ -695,6 +732,8 @@ def gate_execution(path: str, ctx: Context) -> None:
     if entry.get("status") == "quarantined":
         ctx.verdict.add(DENY, "quarantined", f"{path} was stopped by the network watch and is quarantined. {entry.get('why', '')}")
         return
+    if entry.get("status") == "approved" and entry.get("sha256") == files.sha256(path):
+        return  # the user has already said yes to exactly this file; a changed file asks again
     if not _should_gate(path, ctx):
         return
     ctx.flags["runs"] = True
@@ -710,7 +749,10 @@ def gate_execution(path: str, ctx: Context) -> None:
         if outside and binary and not vouched and not ctx.flags.get("watched"):
             ctx.verdict.add(DENY, "needs-network-watch", f"{path} came from outside and no trusted publisher signed it. Start it under the network watch instead:  claude-code-guard run -- <the same command>")
         return
-    ctx.verdict.add(verdict.level, "run-file", f"{path} did not pass verification (SHA-256 {report.get('sha256', '?')}).")
+    if verdict.level == ASK:
+        ctx.flags.setdefault("gated", []).append((path, report.get("sha256")))
+    ctx.verdict.add(verdict.level, "run-file", f"{path} did not pass verification (SHA-256 {report.get('sha256', '?')}). "
+                    "An answer of yes is remembered for this exact file.")
     ctx.verdict.extend(Verdict([f for f in verdict.findings if f.level != ALLOW]))
 
 
@@ -736,13 +778,21 @@ def _candidates(name: str, words: list[str]) -> list[str]:
 def _download(name: str, words: list[str], ctx: Context) -> None:
     ctx.is_download = True
     args = words[1:]
+    lows = [a.lower() for a in args]
+    # Does a file land on disk, or does the content only go by on its way to a pipe?
+    to_stdout = name == "wget" and any(a in ("-qo-", "-o-") for a in lows) or (
+        name == "wget" and "-O" in args and args[args.index("-O") + 1:args.index("-O") + 2] == ["-"])
+    if name in ("start-bitstransfer", "bitsadmin", "certutil", "aria2c") or (name == "wget" and not to_stdout) \
+            or any(a in ("-O", "--remote-name", "-J") for a in args) or any(a in _OUT_FLAGS for a in lows if a != "-o") \
+            or (name == "curl" and "-o" in args):
+        ctx.flags["lands"] = True
     i = 0
     while i < len(args):
         word = args[i]
         low = word.lower()
         if (word in _OUT_FLAGS or low in _OUT_FLAGS) and word != "-O" or (word == "-O" and name == "wget"):
             if i + 1 < len(args):
-                ctx.outputs.append(resolve(expand(args[i + 1], ctx.cwd, ctx.flags.get("assigned", ()))[0], ctx))
+                ctx.outputs.append(resolve(expand(args[i + 1], ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))[0], ctx))
             i += 2
             continue
         if low in _CURL_VALUE or low == "-x":
@@ -752,6 +802,169 @@ def _download(name: str, words: list[str], ctx: Context) -> None:
                 and re.match(r"^[\w.-]+\.[a-zA-Z]{2,}([/:]|$)", word) and word not in ("<", ">"):
             ctx.download_urls.append("http://" + word)
         i += 1
+
+
+_DELETE_CALL = re.compile(
+    r"""(?:rmtree|os\.remove|os\.unlink|os\.rmdir|os\.removedirs|unlinkSync|rmSync|rmdirSync|fs\.rm|fs\.unlink|send2trash)\(\s*r?(["'])(.+?)\1"""
+    r"""|Path\(\s*r?(["'])(.+?)\3\s*\)\.(?:unlink|rmdir)\("""
+    r"""|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\(\s*(["'])(.+?)\5""", re.I)
+_LISTERS = {"get-childitem", "gci", "ls", "dir", "get-item", "gi"}
+_HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+_HERESTRING = re.compile(r"@(['\"])\r?\n(.*?)\r?\n\1@", re.S)
+_INTERPRETERS = {"python", "python3", "py", "node", "perl", "ruby", "php", "deno", "bun"}
+
+
+def _core(words: list[str]) -> list[str]:
+    """A stage without what merely wraps it: sudo, env, NAME=value."""
+    while words and (_name(words[0]) in PREFIXES or re.fullmatch(r"\w+=\S*", words[0])):
+        words = words[1:]
+    return words
+
+
+def _executes_stdin(words: list[str]) -> bool:
+    """True when this stage runs whatever is piped into it.
+
+    A shell does. An interpreter does only when it is given nothing else to run:
+    `curl url | python` runs the download, `curl url | python -c "..."` runs the script
+    written there and merely reads the download.
+    """
+    words = _core(words)
+    if not words:
+        return False
+    name, lows = _name(words[0]), [w.lower() for w in words[1:]]
+    if name in SHELLS | {"iex", "invoke-expression", "source", "."}:
+        return True
+    if name in ("powershell", "pwsh"):
+        for flag in ("-command", "-c"):
+            if flag in lows and lows[lows.index(flag) + 1:lows.index(flag) + 2] == ["-"]:
+                return True
+    if name in _INTERPRETERS | {"powershell", "pwsh", "cmd"}:
+        rest = [a for a in lows if a != "-"]
+        given = {"-c", "-e", "-m", "-p", "--eval", "--print", "-command", "-file", "-encodedcommand", "-enc", "/c", "/k"}
+        return not any(a in given or not a.startswith(("-", "/")) for a in rest)
+    return False
+
+
+def lift_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
+    """Take the here-documents out of a command. Returns the command without them, and
+    each one as (kind, body): "shell" when it is fed to a shell, "code" when it is a
+    program for an interpreter, "data" when it is just text written somewhere.
+
+    `python - <<'EOF' ... EOF` is a Python program, not a list of shell commands. Read as
+    shell it produced one false alarm after another.
+    """
+    lines = command.split("\n")
+    kept: list[str] = []
+    bodies: list[tuple[str, str]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        found = _HEREDOC.search(line)
+        if not found:
+            kept.append(line)
+            i += 1
+            continue
+        end = found.group(2)
+        body: list[str] = []
+        j = i + 1
+        while j < len(lines) and lines[j].strip() != end:
+            body.append(lines[j])
+            j += 1
+        before, after = line[:found.start()], line[found.end():]
+        receiver = _name((re.split(r"[|;&]", before)[-1].split() or [""])[0])
+        if re.search(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash)\b", after) or receiver in SHELLS | {"powershell", "pwsh", "cmd"}:
+            kind = "shell"
+        elif receiver in _INTERPRETERS:
+            kind = "code"
+        else:
+            kind = "data"
+        bodies.append((kind, "\n".join(body)))
+        kept.append(before + " " + after)
+        i = j + 1
+    out = "\n".join(kept)
+    # PowerShell here-strings are text, unless the command goes on to run text.
+    runs_text = bool(re.search(r"(?i)\b(iex|invoke-expression)\b|\|\s*(powershell|pwsh|cmd)\b", out))
+    for found in list(_HERESTRING.finditer(out)):
+        bodies.append(("shell" if runs_text else "data", found.group(2)))
+    out = _HERESTRING.sub(lambda m: m.group(1) * 2, out)
+    return out, bodies
+
+
+def _code_deletes(code: str, ctx: Context) -> None:
+    """Deletions written as code (python -c, a here-document, .NET calls in PowerShell).
+
+    Where the target is written out, it is judged like any other. Where it is computed,
+    nothing is said: a script file is not read either, and a doubt on every `os.remove(x)`
+    taught the user only to click Yes.
+    """
+    for call in _DELETE_CALL.finditer(code):
+        target = call.group(2) or call.group(4) or call.group(6)
+        text, dynamic = expand(target, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
+        if dynamic:
+            continue
+        recursive = bool(re.match(r"(?i)rmtree|rmSync|rmdirSync|fs\.rm\b|\[", call.group(0)))
+        level, detail = classify_delete(resolve(text, ctx), recursive, ctx)
+        if level != ALLOW:
+            ctx.verdict.add(level, "delete", "Code on the command line would delete " + detail)
+    if re.search(r"\$_\.Delete\(", code):  # PowerShell: what a listing returns, deleted one by one
+        listed = re.search(r"(?i)\b(?:get-childitem|gci|ls|dir|get-item|gi)\s+(?:-(?:path|literalpath)\s+)?([^\s|;)]+)", code)
+        if listed and not listed.group(1).startswith("-"):
+            text, dynamic = expand(listed.group(1).strip("\"'"), ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
+            if not dynamic:
+                level, detail = classify_delete(resolve(text, ctx), True, ctx)
+                if level != ALLOW:
+                    ctx.verdict.add(level, "delete", "Everything listed is deleted: " + detail)
+                return
+        ctx.verdict.add(ASK, "delete", "The command deletes whatever a listing returns, and the listing cannot be worked out before it runs.")
+
+
+def _change_dir(args: list[str], ctx: Context) -> None:
+    """`cd somewhere && rm -rf x` deletes somewhere/x. Follow the command where it goes."""
+    target = None
+    skip = False
+    for word in args:
+        if skip:
+            target, skip = word, False
+            break
+        if word.lower() in ("-path", "-literalpath"):
+            skip = True
+        elif not word.startswith("-") or word == "-":
+            target = word
+            break
+    if target is None:
+        ctx.cwd = str(Path.home())  # a bare `cd`
+        return
+    text, dynamic = expand(target, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
+    absolute = bool(re.match(r"^([A-Za-z]:[\\/]|[\\/]|~)", text))
+    if dynamic or target == "-":
+        ctx.flags["cwd_unknown"] = True  # from here on, relative paths cannot be placed
+        return
+    if absolute:
+        ctx.flags["cwd_unknown"] = False
+    ctx.cwd = resolve(text, ctx)
+
+
+def _listing(name: str, args: list[str], ctx: Context) -> None:
+    """Remember what `ls x |` or `Get-ChildItem x |` lists, for the delete it is piped into."""
+    if name == "find":
+        ctx.flags["listing"] = ctx.flags["last_listing"] = ("find", args)
+        return
+    paths, skip = [], False
+    for word in args:
+        if skip:
+            skip = False
+            if paths and paths[-1] is None:
+                paths[-1] = word
+            continue
+        low = word.lower()
+        if low in ("-path", "-literalpath"):
+            paths.append(None)
+            skip = True
+        elif low in ("-filter", "-include", "-exclude", "-depth", "-name", "-erroraction", "-ea"):
+            skip = True
+        elif not word.startswith("-"):
+            paths.append(word)
+    ctx.flags["listing"] = ctx.flags["last_listing"] = ("paths", [p for p in paths if p] or ["."])
 
 
 def _stage(words: list[str], ctx: Context) -> None:
@@ -816,7 +1029,7 @@ def _stage(words: list[str], ctx: Context) -> None:
         elif name in SHELLS | {"wsl"} and "-c" in lows:
             inner, dialect = " ".join(args[lows.index("-c") + 1:]), "bash"
         if inner is not None:
-            sub = Context(ctx.cwd, ctx.cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created)
+            sub = Context(ctx.cwd, ctx.cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created, ctx.project)
             _analyze(inner, sub)
             ctx.is_download = ctx.is_download or sub.is_download
             return
@@ -827,10 +1040,15 @@ def _stage(words: list[str], ctx: Context) -> None:
         for arg in args:
             for part in arg.split(",") if dialect == "powershell" else [arg]:
                 if re.search(r"\s", part.strip()):
-                    sub = Context(ctx.cwd, ctx.cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created)
+                    sub = Context(ctx.cwd, ctx.cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created, ctx.project)
                     _analyze(part.strip(), sub)
                     ctx.is_download = ctx.is_download or sub.is_download
 
+    if name in ("cd", "pushd", "set-location", "sl", "chdir"):
+        _change_dir(args, ctx)
+        return
+    if name in _LISTERS or name == "find":
+        _listing(name, args, ctx)
     if name in ("mkdir", "md", "new-item", "ni"):
         _note_created(args, ctx)
     if name in DELETERS:
@@ -842,23 +1060,27 @@ def _stage(words: list[str], ctx: Context) -> None:
         _find_delete(args, ctx)
     if name in DOWNLOADERS or (name == "certutil" and any("urlcache" in a for a in lows)):
         _download(name, words, ctx)
-    if name == "git" and "clone" in lows:
-        ctx.is_download = True
+    if name == "git" and "clone" in lows and any("://" in a or re.match(r"^[\w.-]+@[\w.-]+:", a) for a in args):
+        ctx.is_download = True   # from another machine; cloning a folder of this one brings nothing in
+        ctx.flags["lands"] = True
 
     declared = {ledger.norm(o) for o in ctx.outputs}
     for raw in _candidates(name, words):
-        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()))
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
         if dynamic:
             continue
         full = resolve(text, ctx)
         if os.path.isfile(full):
             gate_execution(full, ctx)
-        elif ledger.norm(full) in declared or (ctx.is_download and (
+        elif ledger.norm(full) in declared or (ctx.flags.get("lands") and (
                 raw.startswith(("./", ".\\")) or Path(full).suffix.lower() in files.EXEC_BINARY | files.EXEC_SCRIPT)):
             ctx.verdict.add(DENY, "run-before-verify", f"{raw} is downloaded and started by the same command, so it cannot be verified in between. Download it, verify it, then run it.")
 
 
 def _analyze(command: str, ctx: Context) -> None:
+    if ctx.dialect != "bash":
+        # (Join-Path A B) is A\B: write it out, so that what follows can be judged.
+        command = _JOIN_PATH.sub(lambda m: '"' + m.group(1).strip("\"'") + "\\" + m.group(2).strip("\"'") + '"', command)
     raw = command.replace("\r", " ").replace("\n", " ")
     # Text inside quotes is an argument, not a command: `grep "curl | sh" notes.md` runs
     # nothing. Quoted text that IS a command (bash -c "...", Start-Process ... "...") is
@@ -872,10 +1094,12 @@ def _analyze(command: str, ctx: Context) -> None:
             break
     if re.search(_TAMPER_ASK[0][0], raw.lower()):  # base64 hides inside quotes by nature
         ctx.verdict.add(ASK, "risky-change", f"This {_TAMPER_ASK[0][1]}.")
-    if _INLINE_DELETE.search(raw if inline else flat):
-        ctx.verdict.add(ASK, "delete", "Code written on the command line deletes files; what it deletes cannot be checked from here.")
+    if inline or ctx.dialect != "bash":
+        _code_deletes(raw, ctx)
     if _DL_CODE.search(raw if inline else flat):
         ctx.is_download = True
+        if re.search(r"(?i)downloadfile|urlretrieve", raw if inline else flat):
+            ctx.flags["lands"] = True
     if SECRETS.search(raw):
         ctx.flags["secrets"] = True
     # Names the command assigns: from here on they mean what the command says, not what
@@ -886,6 +1110,11 @@ def _analyze(command: str, ctx: Context) -> None:
         name = (match.group(1) or match.group(2)).upper()
         if [a.upper() for a in assigned].count(name) == 1:
             ctx.flags.setdefault("temp_vars", set()).add(name)
+    for match in _LITERAL_ASSIGN.finditer(raw):
+        name = (match.group(1) or match.group(5)).upper()
+        value = next(v for v in (match.group(2), match.group(3), match.group(4), match.group(6), match.group(7)) if v is not None)
+        if [a.upper() for a in assigned].count(name) == 1 and not re.search(r"\$\(|`", value):
+            ctx.flags.setdefault("values", {})[name] = value
     if _SENDS.search(low) or _SENDS_CURL.search(flat) or (inline and _SENDS.search(raw.lower())):
         ctx.flags["sends"] = True
 
@@ -912,7 +1141,7 @@ def _analyze(command: str, ctx: Context) -> None:
     # moved into the folder (cd), every later one is held to the same rule, because from
     # there a bare `ledger.json` is the ledger.
     inside = ledger.within(ctx.cwd, config.state_dir())
-    reaches = False
+    reaches = settings = False
     for stages in statements:
         # The guard's own command, where it is the program being run, is not a mention:
         # `python -I <installed copy>/hooks/command.py verify x` names the protected folder
@@ -922,6 +1151,8 @@ def _analyze(command: str, ctx: Context) -> None:
         plain_read = all(_name(stage[0]) in READERS and ">" not in stage for stage in stages)
         if (named or inside) and not plain_read:
             reaches = True
+        if re.search(r"\.claude/(settings(\.local)?\.json|plugins/)", text) and not plain_read:
+            settings = True
         if named and any(_name(stage[0]) in ("cd", "pushd", "set-location", "sl", "chdir") for stage in stages):
             inside = True
     if any(_runs_user_only(stage) for stage in stages_all):
@@ -930,18 +1161,23 @@ def _analyze(command: str, ctx: Context) -> None:
         ctx.verdict.add(DENY, "self-protection", "CLAUDE_CODE_GUARD_HOME decides where Claude Code Guard keeps its records. The agent cannot set it.")
     elif reaches:
         ctx.verdict.add(DENY, "self-protection", "The command reaches into the folder where Claude Code Guard keeps its installed copy, records and approvals with something other than a plain read.")
-    if re.search(r"\.claude/(settings(\.local)?\.json|plugins/)", mentions) and not read_only:
+    if settings:
         ctx.verdict.add(ASK, "self-protection", "The command touches Claude Code settings, where the safety hooks are switched on, with something other than a plain read.")
 
     for stages in tokenize(command, ctx.dialect):
+        ctx.flags.pop("listing", None)
+        if len(stages) > 1:
+            ctx.flags.pop("last_listing", None)  # a new pipeline: `$_` will mean its items, not the old ones
         for index, words in enumerate(stages):
             try:
+                if index and _executes_stdin(words) and any(_name((_core(s) or [""])[0]) in DOWNLOADERS for s in stages[:index]):
+                    ctx.verdict.add(DENY, "run-from-internet", "Code from the internet goes straight into an interpreter, unseen. Save it to a file, read and verify it, then run it.")
                 _stage(words, ctx)
                 # `echo "some command" | sh`: what is printed into a shell is a command too.
                 if index and ctx.depth < 4 and _name(words[0]) in SHELLS | {"iex", "invoke-expression", "powershell", "pwsh", "cmd"} \
                         and _name(stages[index - 1][0]) in ("echo", "printf", "write-output", "write-host"):
                     sub = Context(ctx.cwd, ctx.cfg, ctx.dialect, ctx.verdict, ctx.download_urls, ctx.outputs,
-                                  ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created)
+                                  ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created, ctx.project)
                     printed = " ".join(stages[index - 1][1:]).replace("\\n", "\n").replace("\\t", " ")
                     _analyze(printed, sub)
             except RecursionError:
@@ -953,8 +1189,24 @@ def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: d
 
     `created` is what the session has made so far (path -> when), as the hook remembers it.
     """
-    ctx = Context(cwd=cwd, cfg=cfg, dialect=dialect, created=created or {})
+    ctx = Context(cwd=cwd, cfg=cfg, dialect=dialect, created=created or {}, project=cwd)
+    command, bodies = lift_heredocs(command)
     _analyze(command, ctx)
+    for kind, body in bodies:
+        if kind == "shell":   # fed to a shell: commands like any other
+            sub = Context(ctx.cwd, cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, 1, ctx.flags, ctx.created, ctx.project)
+            _analyze(body, sub)
+            ctx.is_download = ctx.is_download or sub.is_download
+            command += "\n" + body
+        elif kind == "code":  # a program for an interpreter: only what can be judged in it
+            _code_deletes(body, ctx)
+            if _DL_CODE.search(body):
+                ctx.is_download = True
+                command += "\n" + body  # it fetches: its addresses count
+            if SECRETS.search(body):
+                ctx.flags["secrets"] = True
+            if _SENDS.search(body.lower()):
+                ctx.flags["sends"] = True
     # An address handed to the guard's own `site` or `check` is being asked about, not
     # visited: stopping that command would stop the agent from asking in the first place.
     asked_about = {url for stages in tokenize(command, dialect) for words in stages

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" width="100%" alt="Claude Code Guard: checks that run before the agent acts, even when it never asks permission. 57 of 57 dangerous commands stopped, 40 of 40 ordinary commands untouched, 20 of 20 impostor sites caught, 0.14 s added to each tool call">
+  <img src="docs/banner.svg" width="100%" alt="Claude Code Guard: checks that run before the agent acts, even when it never asks permission. 62 of 62 dangerous commands stopped, 99.8 % of 9,000 real tool calls untouched, 20 of 20 impostor sites caught, 0.14 s added to each tool call">
 </p>
 
 <p align="center">
@@ -48,10 +48,10 @@ Python standard library only. Nothing to install besides Python, no account need
 
 | When the agent is about to | The guard |
 |---|---|
-| **Delete** something | works out the real target (variables, wildcards, `~`, nested shells). Disk roots, your home, system folders, personal folders and the folder above the project are refused. Outside the project, a git history, or more than 50 files not in git is a doubt, and a doubt reaches you only when there is something to lose: an empty folder, what this same session created, and what git can restore go through without a question. |
+| **Delete** something | works out the real target (variables the command sets, wildcards, `~`, nested shells, `cd` on the way, what a listing is piped into). Disk roots, your home, system folders, personal folders and the folder above the project are refused. Outside the project, a git history, or more than 50 files not in git is a doubt, and a doubt reaches you only when there is something to lose: an empty folder, what this same session created, and what git can restore go through without a question. |
 | **Visit a site** | checks the address for imitation of a known name (`g1thub.com`, `github.com.evil.example`, `paypal.net`), hidden destinations (`user@host` tricks, link shorteners), bare IP addresses, abused endings and odd ports, then asks Cloudflare's malware-filtering DNS whether the name is blocked. |
 | **Download** a file | does all of the above on the source, refuses a download piped straight into an interpreter (`curl ... \| sh`, `iwr ... \| iex`), refuses download-and-run in one command, and records the file as unverified. |
-| **Run a file** that came from outside | computes its SHA-256, compares it with the publisher's value if you gave one, checks the digital signature, reads where Windows says it came from, checks that a "document" is not a program in disguise, scans it with Microsoft Defender when Defender is active, and looks the hash up on VirusTotal. A file nothing vouches for stops for your decision. |
+| **Run a file** that came from outside | computes its SHA-256, compares it with the publisher's value if you gave one, checks the digital signature, reads where Windows says it came from, checks that a "document" is not a program in disguise, scans it with Microsoft Defender when Defender is active, and looks the hash up on VirusTotal. A file nothing vouches for stops for your decision, once: a yes is remembered for that exact file, and a changed file asks again. |
 | **Start an unknown program** | a program that came from outside and that no trusted publisher signed is refused when started directly: it must go through `claude-code-guard run`, which watches it and everything it starts. A connection to the internet on an unusual port, or a port opened to the whole network, kills the entire process tree at once, quarantines the file and writes an analysis. |
 | **Read outside content** (web pages, search results, tool output) | scans it for text addressed to an AI. If it finds any, it tells the agent not to obey, and marks the session: for the next 30 minutes downloads, running outside files, sending data out and reading credentials need your approval. Only what came from outside counts: a web tool, a connector, what a download printed. |
 | **Send credentials out** | a command that reads stored credentials (SSH keys, `.env`, credential files) and sends data to a site that is not a known one is refused, marked session or not. A token from the environment sent to an unknown site stops for your decision; sent to a known site, such as a service's own API, it passes. The log never keeps the value of a password or token. |
@@ -100,9 +100,10 @@ On the PC it was written on (Windows 11, Python 3.12), on 15 November 2026.
 
 | | Result | How to repeat it |
 |---|---|---|
-| **Tests** | 64 of 64 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
-| **Dangerous commands** | 57 of 57 stopped | `python tools/probe.py` |
-| **Ordinary commands** | 40 of 40 pass without a false alarm | `python tools/probe.py` |
+| **Tests** | 74 of 74 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
+| **Dangerous commands** | 62 of 62 stopped | `python tools/probe.py` |
+| **Ordinary commands** | 46 of 46 pass without a false alarm | `python tools/probe.py` |
+| **Real sessions, replayed** | 9,000 tool calls recorded in 53 past Claude Code sessions on other projects, read by the guard without running them: 8,985 pass untouched (99.83 %), 15 are put to the user (0.17 %), none is refused, none crashes. About half of the 15 are right to ask: a whole project folder about to be deleted, a program added to Windows startup, three unsigned programs. | `python tools/replay.py`, on your own sessions |
 | **Real sites** | 49 of 49 pass unquestioned | `python tools/probe.py` |
 | **Impostor addresses** | 20 of 20 stopped | `python tools/probe.py` |
 | **Cost per tool call** | 0.14 s for an ordinary command (median of 10) | timed on the hook's entry point |
@@ -243,7 +244,7 @@ a prompt really appears in it: where none does, the doubt would pass unasked.
 | Installed copy | `~/.claude-code-guard/app` | What the hooks actually run. Made by `install`, off limits to the agent. |
 | Wiring | `hooks/` | `hooks.json` for the plugin, `run.py` the isolated launcher, `command.py` the command by full path. |
 | Agent guide | `skills/safe-operations/` | What the agent reads so it plans for the checks instead of colliding with them. |
-| Proof | `tests/`, `tools/probe.py`, `tools/window_preview.py` | The tests, the dangerous and ordinary commands thrown at the reader, and the window shown with sample content. |
+| Proof | `tests/`, `tools/probe.py`, `tools/replay.py`, `tools/window_preview.py` | The tests, the dangerous and ordinary commands thrown at the reader, your own past sessions replayed through the guard, and the window shown with sample content. |
 
 Three decisions worth knowing:
 
@@ -277,12 +278,12 @@ temporary folder; the agent is not allowed to set that variable.
   behave in bypass mode. That is why a doubt is put to you in a window of the guard's own
   rather than through Claude Code's prompt,
   and why [The first three minutes](#the-first-three-minutes) exists. Do it.
-- **Its first hour of real use found four false alarms and a hole.** Refused by mistake:
-  reading its own log through `cut`; reading it on the same line as an unrelated
-  `git status`; `find . -name __pycache__ -exec rm -rf {} +`, taken for a deletion of the
-  whole project; and asking the guard itself about a suspicious address with
-  `claude-code-guard site`. Not refused: `cd` into its records followed by an edit. All
-  five are fixed and in the tests. Expect more of each.
+- **Real use keeps finding things.** Its first hour found four false alarms and a hole.
+  Replaying 9,000 recorded tool calls then found a worse hole (`cd ~ && rm -rf Documents`
+  was judged against the project folder, found nothing there, and passed) and a dozen
+  kinds of false alarm: a download piped into `python -c`, a Python program in a
+  here-document read as shell, a variable the command had just set. All are fixed and in
+  the tests. Run `python tools/replay.py` on your own sessions and expect to find more.
 - **The plugin route is untested.** `install.bat` writes the hooks with a full path and
   was tried against a copy of a settings file. The `/plugin` route, with the plugin at the
   root of its own marketplace, follows the documentation but was not run.
@@ -294,7 +295,8 @@ temporary folder; the agent is not allowed to set that variable.
   the same hand that wrote the checks. The numbers above say it catches what its author
   thought of, not what an attacker will think of.
 - **It reads commands, it does not run them in a cage.** What a script does inside
-  (`python cleanup.py`) is not seen. Aliases, shell functions and tools the guard has
+  (`python cleanup.py`) is not seen, and neither is a deletion written as code whose
+  target is computed rather than written out. Aliases, shell functions and tools the guard has
   never heard of are not understood. An agent set on getting around it can find a way.
 - **It knows only part of what the session made.** Files written with the Write tool
   and folders made with `mkdir` or `New-Item` are remembered. A file a command created

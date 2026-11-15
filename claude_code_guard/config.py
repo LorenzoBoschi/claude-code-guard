@@ -42,7 +42,8 @@ DEFAULTS: dict = {
         # question them for carrying a known name on an unexpected ending.
         "github.io", "google.it", "google.co.uk", "google.de", "google.fr", "google.es",
         "amazon.it", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.es", "apple.it",
-        "microsoft.it", "adobe.io",
+        "microsoft.it", "adobe.io", "whatsapp.net", "fbcdn.net", "googleusercontent.com",
+        "windows.net", "office.net", "azureedge.net", "media-amazon.com",
     ],
     # Names that impostors imitate. Compared with every untrusted address.
     "brands": [
