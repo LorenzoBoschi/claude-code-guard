@@ -506,21 +506,22 @@ class Hook(unittest.TestCase):
         from claude_code_guard import prompt
         event, verdict = self.doubt()
         window = dict(CFG, confirm_with="dialog")
-        with mock.patch.object(prompt, "ask_user", return_value=prompt.YES) as shown:
-            self.assertIsNone(hook._decide(verdict, event, window))                       # Yes: it runs
-            said = shown.call_args.args[0]
-            self.assertIn("git history", said)                                            # the guard's reason
-            self.assertIn("rm -rf .git", said)                                            # and the action itself
+        with mock.patch.object(prompt, "decide", return_value=(prompt.YES, False)) as shown:
+            self.assertIsNone(hook._decide(verdict, event, window))                       # Allow once: it runs
+            tool, action, findings = shown.call_args.args[:3]
+            self.assertEqual((tool, action), ("Bash", "rm -rf .git"))                     # the action itself
+            self.assertIn("git history", findings[0])                                     # and the guard's reason
+            self.assertFalse(shown.call_args.kwargs["offer_clear"])                       # no mark to remove here
         for answer, word in ((prompt.NO, "refused"), (prompt.TIMEOUT, "did not answer")):
-            with mock.patch.object(prompt, "ask_user", return_value=answer):
+            with mock.patch.object(prompt, "decide", return_value=(answer, False)):
                 out = hook._decide(verdict, event, window)["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny")
             self.assertIn(word, out["permissionDecisionReason"])
             self.assertNotIn("approve", out["permissionDecisionReason"])                  # no code: the answer was given
-        with mock.patch.object(prompt, "ask_user", return_value=None):                    # no desktop to show a window on
+        with mock.patch.object(prompt, "decide", return_value=(None, False)):             # no desktop to show a window on
             out = hook._decide(verdict, event, window)["hookSpecificOutput"]
         self.assertIn("claude-code-guard approve", out["permissionDecisionReason"])       # falls back to a code
-        with mock.patch.object(prompt, "ask_user") as shown:                              # a certainty is never put to a vote
+        with mock.patch.object(prompt, "decide") as shown:                                # a certainty is never put to a vote
             event["tool_input"] = {"command": "rm -rf ~"}
             out = hook._decide(hook.pre_tool(event, CFG)[0], event, window)["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny")
@@ -545,10 +546,14 @@ class Hook(unittest.TestCase):
         event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": fetch, "cwd": str(self.project),
                  "session_id": "new", "permission_mode": "bypassPermissions", "tool_use_id": "k"}
         window = dict(CFG, confirm_with="dialog")
-        with mock.patch.object(prompt, "ask_user", side_effect=[prompt.YES, prompt.NO]):  # allow once, keep asking
+        with mock.patch.object(prompt, "decide", return_value=(prompt.YES, False)) as shown:  # allow once, keep asking
             self.assertIsNone(hook._decide(hook.pre_tool(event, CFG)[0], event, window))
+            self.assertTrue(shown.call_args.kwargs["offer_clear"])                        # the window offers to remove the mark
         self.assertEqual(self.pre("Bash", fetch, session="new")["permissionDecision"], "deny")
-        with mock.patch.object(prompt, "ask_user", side_effect=[prompt.YES, prompt.YES]): # allow, and remove the mark
+        with mock.patch.object(prompt, "decide", return_value=(prompt.NO, True)):         # a refusal removes nothing
+            hook._decide(hook.pre_tool(event, CFG)[0], event, window)
+        self.assertEqual(self.pre("Bash", fetch, session="new")["permissionDecision"], "deny")
+        with mock.patch.object(prompt, "decide", return_value=(prompt.YES, True)):        # allow, and remove the mark
             self.assertIsNone(hook._decide(hook.pre_tool(event, CFG)[0], event, window))
         self.assertIsNone(self.pre("Bash", fetch, session="new"))
 
@@ -753,6 +758,31 @@ class Installing(unittest.TestCase):
         finally:
             shutil.rmtree(home, ignore_errors=True)
             shutil.rmtree(app, ignore_errors=True)
+
+
+class Window(unittest.TestCase):
+    """The window itself is checked by eye (tools/window_preview.py). Here: what is around it."""
+
+    def test_falls_back_when_it_cannot_be_drawn(self):
+        from unittest import mock
+        from claude_code_guard import prompt
+        with mock.patch.object(prompt, "_window", return_value=None), \
+                mock.patch.object(prompt, "ask_user", side_effect=[prompt.YES, prompt.YES]) as box:
+            self.assertEqual(prompt.decide("Bash", "x", ["why"], 5, offer_clear=True), (prompt.YES, True))
+            self.assertIn("why", box.call_args_list[0].args[0])                              # the plain box says the same
+        with mock.patch.object(prompt, "_window", return_value=None), mock.patch.object(prompt, "ask_user", return_value=None):
+            self.assertEqual(prompt.decide("Bash", "x", ["why"], 5), (None, False))          # nothing can be shown: a code
+        with mock.patch.object(prompt, "_window", return_value=(prompt.NO, False)) as window, \
+                mock.patch.object(prompt, "ask_user") as box:
+            self.assertEqual(prompt.decide("Bash", "x", ["why"], 5), (prompt.NO, False))
+            box.assert_not_called()                                                          # the window answered
+
+    def test_the_shield_is_drawn_not_shipped(self):
+        from claude_code_guard import prompt
+        self.assertTrue(prompt._inside(0.5, 0.5, prompt._SHIELD))
+        self.assertFalse(prompt._inside(0.02, 0.9, prompt._SHIELD))
+        self.assertFalse([p for p in (Path(__file__).resolve().parent.parent / "claude_code_guard").iterdir()
+                          if p.suffix in (".png", ".ico", ".gif")])
 
 
 class Tokens(unittest.TestCase):

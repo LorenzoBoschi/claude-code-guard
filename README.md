@@ -73,8 +73,16 @@ Python standard library only. Nothing to install besides Python, no account need
 | **Ask** | a doubt | In a mode that prompts, you get Claude Code's own permission prompt with the reason. In every other mode, bypass included, a window of the guard's own appears with the reason and the action: **Yes** allows it once, **No** refuses, and no answer in two minutes counts as No. |
 | **Deny** | a certainty | Refused and written to the log. Final for the agent. |
 
-The window is shown by the guard, outside the conversation, so nothing the agent writes
-can answer it. Where no window can be shown (no desktop, not Windows, or
+<p align="center">
+  <img src="docs/window.png" width="606" alt="The guard's window: its shield and name, an ASK label, why the action is a doubt, the command Claude wants to run, and two buttons, Refuse and Allow once, with a countdown">
+</p>
+
+The window carries the guard's shield and name, so there is no doubt about who is
+asking. It says why the action is a doubt first, then shows the command in Claude's own
+words. **Refuse** has the focus, **Allow once** wakes up only after a moment (a key
+pressed while you were typing elsewhere must not allow anything), and Esc or closing the
+window refuses. It is shown by the guard, outside the conversation, so nothing the agent
+writes can answer it. Where no window can be shown (no desktop, not Windows, or
 `"confirm_with": "code"` in the settings) the action is refused with a one-time code
 instead, which you allow from your own terminal:
 
@@ -92,7 +100,7 @@ On the PC it was written on (Windows 11, Python 3.12), on 15 November 2026.
 
 | | Result | How to repeat it |
 |---|---|---|
-| **Tests** | 62 of 62 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
+| **Tests** | 64 of 64 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
 | **Dangerous commands** | 57 of 57 stopped | `python tools/probe.py` |
 | **Ordinary commands** | 40 of 40 pass without a false alarm | `python tools/probe.py` |
 | **Real sites** | 49 of 49 pass unquestioned | `python tools/probe.py` |
@@ -228,13 +236,14 @@ a prompt really appears in it: where none does, the doubt would pass unasked.
 | Injection | `claude_code_guard/injection.py` | Instruction-shaped text in outside content. |
 | Network watch | `claude_code_guard/netwatch.py` | Runs a program and kills it on an unexpected connection. |
 | Ledger | `claude_code_guard/ledger.py` | Downloaded files, verdicts, approvals, audit log, in `~/.claude-code-guard`. |
+| Window | `claude_code_guard/prompt.py` | The window a doubt is put to you in, drawn with Python's own toolkit. No image files. |
 | Policy | `claude_code_guard/policy.py` | Allow, ask, deny, and how findings combine. |
 | Settings | `claude_code_guard/config.py` | Defaults and the user's overrides. |
 | Command line | `claude_code_guard/cli.py` | The `claude-code-guard` command, and the installer. |
 | Installed copy | `~/.claude-code-guard/app` | What the hooks actually run. Made by `install`, off limits to the agent. |
 | Wiring | `hooks/` | `hooks.json` for the plugin, `run.py` the isolated launcher, `command.py` the command by full path. |
 | Agent guide | `skills/safe-operations/` | What the agent reads so it plans for the checks instead of colliding with them. |
-| Proof | `tests/`, `tools/probe.py` | The tests, and the dangerous and ordinary commands thrown at the reader. |
+| Proof | `tests/`, `tools/probe.py`, `tools/window_preview.py` | The tests, the dangerous and ordinary commands thrown at the reader, and the window shown with sample content. |
 
 Three decisions worth knowing:
 

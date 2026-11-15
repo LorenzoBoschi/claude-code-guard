@@ -169,20 +169,14 @@ def _ask_in_a_window(verdict: Verdict, event: dict, cfg: dict) -> str | None:
     """One click instead of a code. Returns "yes", "no", "timeout", or None if no window can be shown."""
     tool = event.get("tool_name") or ""
     findings = [f.detail for f in verdict.findings if f.level == ASK]
-    seconds = cfg["dialog_timeout"]
-    answer = prompt.ask_user(prompt.doubt_text(tool, _redact(_describe(event), 700), findings, seconds), timeout=seconds)
-    if answer == prompt.YES and any(f.rule == "after-injection" for f in verdict.findings):
-        # The same click that allowed the action can end the questions for this session.
-        again = prompt.ask_user(
-            "Allowed, this once.\n\nThis session is marked because outside content tried to give orders. "
-            "While it is marked, downloads, running outside files, sending data and reading credentials are put to you.\n\n"
-            "Yes  =  remove the mark: stop asking for this session.\nNo  =  keep asking each time.",
-            timeout=30)
-        if again == prompt.YES:
-            data = ledger.load()
-            _session(data, event)["taint"] = None
-            ledger.save(data)
-            ledger.audit("mark-cleared", by="dialog")
+    marked = any(f.rule == "after-injection" for f in verdict.findings)
+    answer, clear = prompt.decide(tool, _redact(_describe(event), 700), findings, cfg["dialog_timeout"], offer_clear=marked)
+    if answer == prompt.YES and clear:
+        # The same window that allowed the action can end the questions for this session.
+        data = ledger.load()
+        _session(data, event)["taint"] = None
+        ledger.save(data)
+        ledger.audit("mark-cleared", by="window")
     return answer
 
 
