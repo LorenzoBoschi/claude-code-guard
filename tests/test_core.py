@@ -808,13 +808,22 @@ Connessioni attive
         self.assertIn(os.getpid(), netwatch.process_table())
 
     def test_clean_program_runs_to_the_end(self):
-        self.assertEqual(netwatch.supervise([sys.executable, "-c", "print('ok')"], CFG), 0)
+        self.assertEqual(netwatch.supervise([sys.executable, "-c", "pass"], CFG), 0)
 
     def test_listener_is_stopped_and_the_script_quarantined(self):
+        import contextlib
+        import io
         folder = Path(tempfile.mkdtemp(prefix="guard-net-"))
         script = folder / "listener.py"
         script.write_text("import socket,time\ns=socket.socket()\ns.bind(('0.0.0.0',0))\ns.listen()\ntime.sleep(30)\n")
-        self.assertEqual(netwatch.supervise([sys.executable, str(script)], CFG), 97)
+        # What the guard says when it stops a program is read here, not shown: on the screen
+        # of someone running the tests it looked like a real alarm.
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(netwatch.supervise([sys.executable, str(script)], CFG), 97)
+        self.assertIn("stopped the program", said.getvalue())
+        self.assertIn("to the whole network", said.getvalue())
+        self.assertIn("is quarantined", said.getvalue())
         self.assertEqual(ledger.file_entry(str(script))["status"], "quarantined")
         self.assertIsNone(ledger.file_entry(sys.executable))  # the interpreter is not blamed
         shutil.rmtree(folder, ignore_errors=True)

@@ -1,7 +1,7 @@
 @echo off
 rem Claude Code Guard - installation by double click.
 rem It does two things:
-rem   1. runs the tests, to see that Claude Code Guard works on this PC
+rem   1. checks that Claude Code Guard works on this PC
 rem   2. copies the guard to its own folder and switches the hooks on in your
 rem      Claude Code settings, after asking you. This folder is not needed afterwards.
 rem A copy of the previous settings is kept next to the file.
@@ -19,10 +19,12 @@ echo.
 python -c "import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>nul
 if errorlevel 1 goto nopython
 
-echo   [1 of 2] Testing on this PC
-echo.
-python -m unittest discover -s tests
+echo   [1 of 2] Checking that the guard works on this PC (a few seconds)
+rem The checks stop a harmless test program on purpose. What they print is kept in a
+rem file and shown only if something fails: on screen it looked like a real alarm.
+python -m unittest discover -s tests > "%TEMP%\claude-code-guard-checks.log" 2>&1
 if errorlevel 1 goto failed
+echo   All checks passed.
 
 echo.
 echo   [2 of 2] Copying the guard and switching the hooks on
@@ -44,7 +46,9 @@ goto end
 
 :failed
 echo.
-echo   The tests did not pass, so nothing was installed. The lines above say what failed.
+echo   The checks did not pass, so nothing was installed. This is what failed:
+echo.
+type "%TEMP%\claude-code-guard-checks.log"
 
 :end
 echo.
