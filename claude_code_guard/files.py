@@ -187,6 +187,12 @@ def verify(path: str, cfg: dict, expected: str | None = None, online: bool | Non
         what = "script: read it in full first" if ext in EXEC_SCRIPT or kind == "script" else "program"
         verdict.add(ASK, "unproven-file", f"Nothing vouches for this {what}: no valid signature and no VirusTotal record. {how}")
 
+    with ledger.locked():
+        _remember(cache_key, ledger.norm(path), digest, verdict, report)
+    return verdict, report
+
+
+def _remember(cache_key: str, key: str, digest: str, verdict: Verdict, report: dict) -> None:
     data = ledger.load()
     data["verdicts"] = {k: v for k, v in data["verdicts"].items() if time.time() - v["ts"] < 86400}
     data["verdicts"][cache_key] = {
@@ -194,8 +200,6 @@ def verify(path: str, cfg: dict, expected: str | None = None, online: bool | Non
         "findings": verdict.as_dict()["findings"],
         "report": {k: report.get(k) for k in ("kind", "signature", "defender", "virustotal")},
     }
-    key = ledger.norm(path)
-    if key in data["files"] and data["files"][key].get("status") != "quarantined":
+    if key in data["files"] and data["files"][key].get("status") not in ("quarantined", "approved"):
         data["files"][key].update(status={ALLOW: "verified", ASK: "doubtful", DENY: "blocked"}[verdict.level], sha256=digest)
     ledger.save(data)
-    return verdict, report

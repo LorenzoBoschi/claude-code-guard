@@ -41,9 +41,10 @@ def _cached(kind: str, key: str, cfg: dict):
 
 
 def _store(kind: str, key: str, value) -> None:
-    data = ledger.load()
-    data["reputation"][f"{kind}:{key}"] = {"ts": time.time(), "value": value}
-    ledger.save(data)
+    with ledger.locked():
+        data = ledger.load()
+        data["reputation"][f"{kind}:{key}"] = {"ts": time.time(), "value": value}
+        ledger.save(data)
 
 
 def dns_blocked(host: str, cfg: dict) -> bool | None:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -44,7 +46,7 @@ def save(data: dict) -> None:
     # writes its own temporary file; on Windows the swap can be refused for an instant
     # while another process holds the ledger, so it is retried rather than failing closed.
     target = _path()
-    tmp = target.with_suffix(f".{os.getpid()}.tmp")
+    tmp = target.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     for attempt in range(20):
         try:
@@ -53,6 +55,51 @@ def save(data: dict) -> None:
         except PermissionError:
             time.sleep(0.02 * (attempt + 1))
     os.replace(tmp, target)
+
+
+_mine = threading.local()  # how deep this thread already is inside locked()
+
+
+@contextlib.contextmanager
+def locked():
+    """One hook at a time may read the ledger, change it and write it back.
+
+    Claude Code runs tool calls in parallel. Without this, two hooks that both read, both
+    change and both write lose one of the two changes, and the one lost can be the mark
+    that outside content tried to give orders. Hold it for the few lines of a change,
+    never while a window is open or a lookup is running.
+    """
+    if getattr(_mine, "depth", 0):  # already ours, further up the same call
+        yield
+        return
+    lock = config.state_dir() / "ledger.lock"
+    handle = None
+    waited = 0.0
+    while handle is None:
+        try:
+            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > 10:  # left behind by a hook that died
+                    lock.unlink()
+                    continue
+            except OSError:
+                pass
+            if waited > 5:
+                break  # better a rare lost write than a guard that refuses everything
+            time.sleep(0.02)
+            waited += 0.02
+        except OSError:
+            break
+    _mine.depth = 1
+    try:
+        yield
+    finally:
+        _mine.depth = 0
+        if handle is not None:
+            os.close(handle)
+            with contextlib.suppress(OSError):
+                lock.unlink()
 
 
 def audit(event: str, **fields) -> None:
@@ -69,7 +116,8 @@ def file_entry(path: str | os.PathLike) -> dict | None:
 
 
 def record_file(path: str | os.PathLike, **fields) -> None:
-    data = load()
-    entry = data["files"].setdefault(norm(path), {"first_seen": time.time()})
-    entry.update(fields)
-    save(data)
+    with locked():
+        data = load()
+        entry = data["files"].setdefault(norm(path), {"first_seen": time.time()})
+        entry.update(fields)
+        save(data)

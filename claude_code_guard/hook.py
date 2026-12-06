@@ -53,6 +53,7 @@ def _session(data: dict, event: dict) -> dict:
     sid = str(event.get("session_id") or "none")
     session = data["sessions"].setdefault(sid, {"external_hosts": [], "user_hosts": [], "taint": None})
     session.setdefault("created", {})  # what the session has made: path -> when
+    session.setdefault("named", [])    # folders the user wrote out in a message
     return session
 
 
@@ -81,8 +82,24 @@ def _find_urls(value, found: list[str]) -> list[str]:
     return found
 
 
-def _check_write(path: str, cwd: str, verdict: Verdict) -> None:
+def _check_write(path: str, cwd: str, verdict: Verdict, cfg: dict | None = None, created: dict | None = None,
+                 named: list | None = None) -> None:
     full = os.path.abspath(os.path.join(cwd, path))
+    before = len(verdict.findings)
+    _check_place(full, verdict)
+    claude_home = os.path.join(os.path.expanduser("~"), ".claude")  # Claude Code's own notes and plans
+    if cfg is None or len(verdict.findings) != before or not os.path.isfile(full) or ledger.within(full, claude_home):
+        return
+    # An existing file outside the project: changing it loses what was in it.
+    ctx = shell.Context(cwd=cwd, cfg=cfg, created=created or {}, project=cwd)
+    ctx.flags["roots"] = list(named or ())
+    level, detail = shell.classify_delete(full, False, ctx)
+    if level != ALLOW:
+        verdict.add(level, "overwrite", "This replaces a file that is not part of the project. " + detail
+                    + " A yes holds for this file for the rest of the session.")
+
+
+def _check_place(full: str, verdict: Verdict) -> None:
     reason = shell.protected_reason(full)
     if reason:
         verdict.add(DENY, "self-protection", f"{full} cannot be changed by the agent: {reason}.")
@@ -110,7 +127,7 @@ def pre_tool(event: dict, cfg: dict) -> tuple[Verdict, dict]:
 
     if tool in ("Bash", "PowerShell"):
         command = str(inp.get("command") or "")
-        ctx = shell.analyze(command, cwd, cfg, "bash" if tool == "Bash" else "powershell", session["created"])
+        ctx = shell.analyze(command, cwd, cfg, "bash" if tool == "Bash" else "powershell", session["created"], session["named"])
         verdict.extend(ctx.verdict)
         info["creates"] = ctx.flags.get("creates", [])
         info["gated"] = ctx.flags.get("gated", [])
@@ -124,8 +141,12 @@ def pre_tool(event: dict, cfg: dict) -> tuple[Verdict, dict]:
     elif tool in WRITE_TOOLS:
         path = inp.get("file_path") or inp.get("notebook_path")
         if path:
-            _check_write(str(path), cwd, verdict)
+            # Only a tool that replaces the whole file is put to the user. An edit changes the
+            # lines it names and leaves the rest, and asking for each one taught nothing.
+            replaces = tool == "Write"
+            _check_write(str(path), cwd, verdict, cfg if replaces else None, session["created"], session["named"])
             full = os.path.abspath(os.path.join(cwd, str(path)))
+            info["replaced"] = [full] if replaces else []
             if not os.path.lexists(full):
                 info["creates"] = [full]  # a new file, not an overwrite: the session's own
     elif tool == "Read":
@@ -146,7 +167,8 @@ def pre_tool(event: dict, cfg: dict) -> tuple[Verdict, dict]:
     if risky and taint:
         verdict.add(ASK, "after-injection", f"This action {' and '.join(risky)}. Earlier in this session {taint['source']} returned text addressed to the AI ({taint['kinds']}); this is the kind of action such text tries to cause.")
     elif "sends data out" in risky:
-        foreign = [h for h in targets if h in session["external_hosts"] and h not in session["user_hosts"] and not urls.is_trusted(h, cfg)]
+        foreign = [h for h in targets if h in session["external_hosts"] and h not in session["user_hosts"]
+                   and (not urls.is_trusted(h, cfg) or urls.is_shared(h, cfg))]
         if foreign:
             verdict.add(ASK, "unrequested-destination", f"Data would be sent to {foreign[0]}, an address that came from outside content and that the user never named.")
     return verdict, info
@@ -160,10 +182,23 @@ def active_mark(session: dict, cfg: dict) -> dict | None:
     return None
 
 
-def _describe(event: dict) -> str:
-    """The action in the fewest words: the command itself, or the tool's input."""
+_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
+
+def _describe(event: dict, limit: int = 700) -> str:
+    """The action as the user will read it: the command itself, or the tool's input.
+
+    A long command is shown by its beginning AND its end, with the cut stated: the part
+    that matters must not be able to hide past the edge. Characters that are invisible or
+    reverse the direction of text are shown as a mark, for the same reason.
+    """
     inp = event.get("tool_input") or {}
-    return str(inp.get("command") or inp.get("url") or inp.get("file_path") or inp)
+    text = _redact(str(inp.get("command") or inp.get("url") or inp.get("file_path") or inp), 10 ** 6)
+    text = _INVISIBLE.sub("\u25a1", text)
+    if len(text) > limit:
+        head, tail = limit * 3 // 5, limit * 2 // 5 - 40
+        text = f"{text[:head]}\n   [... {len(text) - head - tail} characters not shown ...]\n{text[-tail:]}"
+    return text
 
 
 def _ask_in_a_window(verdict: Verdict, event: dict, cfg: dict) -> str | None:
@@ -171,12 +206,13 @@ def _ask_in_a_window(verdict: Verdict, event: dict, cfg: dict) -> str | None:
     tool = event.get("tool_name") or ""
     findings = [f.detail for f in verdict.findings if f.level == ASK]
     marked = any(f.rule == "after-injection" for f in verdict.findings)
-    answer, clear = prompt.decide(tool, _redact(_describe(event), 700), findings, cfg["dialog_timeout"], offer_clear=marked)
+    answer, clear = prompt.decide(tool, _describe(event), findings, cfg["dialog_timeout"], offer_clear=marked)
     if answer == prompt.YES and clear:
         # The same window that allowed the action can end the questions for this session.
-        data = ledger.load()
-        _session(data, event)["taint"] = None
-        ledger.save(data)
+        with ledger.locked():
+            data = ledger.load()
+            _session(data, event)["taint"] = None
+            ledger.save(data)
         ledger.audit("mark-cleared", by="window")
     return answer
 
@@ -191,19 +227,21 @@ def _decide(verdict: Verdict, event: dict, cfg: dict) -> dict | None:
     ledger.audit("decision", tool=tool, level=level, mode=event.get("permission_mode"),
                  findings=verdict.as_dict()["findings"], input=_redact(str(event.get("tool_input"))))
     if level == ASK and cfg["doubt_mode"] == "ask":
-        mode = event.get("permission_mode")
-        if mode is None or mode in cfg["prompting_modes"]:
+        # Only a mode known to prompt gets Claude Code's own prompt. An event that names no
+        # mode at all is not one of them: there the guard asks for itself.
+        if event.get("permission_mode") in cfg["prompting_modes"]:
             return _answer("ask", "Claude Code Guard wants your decision.\n" + verdict.reason())
         # A mode that never prompts: the user decides out of band.
         code = hashlib.sha256((tool + json.dumps(event.get("tool_input"), sort_keys=True, default=str)).encode()).hexdigest()[:10]
-        data = ledger.load()
-        approval = data["approvals"].get(code)
         now = time.time()
-        if approval and approval.get("state") == "approved" and now - approval["ts"] < _APPROVAL_MINUTES * 60:
-            del data["approvals"][code]
-            ledger.save(data)
-            ledger.audit("approved-run", tool=tool, code=code)
-            return None
+        with ledger.locked():
+            data = ledger.load()
+            approval = data["approvals"].get(code)
+            if approval and approval.get("state") == "approved" and now - approval["ts"] < _APPROVAL_MINUTES * 60:
+                del data["approvals"][code]
+                ledger.save(data)
+                ledger.audit("approved-run", tool=tool, code=code)
+                return None
         if cfg["confirm_with"] == "dialog":
             answer = _ask_in_a_window(verdict, event, cfg)
             if answer == prompt.YES:
@@ -215,10 +253,13 @@ def _decide(verdict: Verdict, event: dict, cfg: dict) -> dict | None:
                 return _answer("deny", reason + f"\nThe user was asked in a window and {said}. Do not repeat the action "
                                "and do not look for another way to the same effect. Say what you wanted and carry on with the rest.")
             # No window could be shown here: fall back to a code.
-        data["approvals"][code] = {"state": "pending", "ts": now, "tool": tool,
-                                   "what": _redact(str(event.get("tool_input")), 400), "why": verdict.reason()}
-        data["approvals"] = {k: v for k, v in data["approvals"].items() if now - v["ts"] < 86400}
-        ledger.save(data)
+        with ledger.locked():
+            data = ledger.load()  # read again: a window may have been open for two minutes
+            now = time.time()
+            data["approvals"][code] = {"state": "pending", "ts": now, "tool": tool,
+                                       "what": _redact(str(event.get("tool_input")), 400), "why": verdict.reason()}
+            data["approvals"] = {k: v for k, v in data["approvals"].items() if now - v["ts"] < 86400}
+            ledger.save(data)
         reason += (
             f"\nThis is a doubt, not a certainty, so the user can allow it once. Tell the user exactly what you "
             f"wanted to do and why Claude Code Guard objected. If they agree they run, in their own terminal:  claude-code-guard approve {code}\n"
@@ -253,15 +294,17 @@ def post_tool(event: dict, cfg: dict) -> dict | None:
     tool = event.get("tool_name") or ""
     inp = event.get("tool_input") or {}
     notes: list[str] = []
-    data = ledger.load()
-    key = str(event.get("tool_use_id") or event.get("session_id") or "none")
-    if key not in data["pending"]:  # no call id on this event: fall back to the session's oldest download
-        sid = str(event.get("session_id") or "none")
-        key = next((k for k, v in data["pending"].items() if v.get("session") == sid), key)
-    pending = data["pending"].pop(key, None)
-    data["pending"] = {k: v for k, v in data["pending"].items() if time.time() - v["ts"] < 3600}
+    with ledger.locked():
+        data = ledger.load()
+        key = str(event.get("tool_use_id") or event.get("session_id") or "none")
+        if key not in data["pending"]:  # no call id on this event: fall back to the session's oldest download
+            sid = str(event.get("session_id") or "none")
+            key = next((k for k, v in data["pending"].items() if v.get("session") == sid), key)
+        pending = data["pending"].pop(key, None)
+        data["pending"] = {k: v for k, v in data["pending"].items() if time.time() - v["ts"] < 3600}
+        if pending:
+            ledger.save(data)
     if pending:
-        ledger.save(data)
         paths = [p for p in pending["outputs"] if os.path.isfile(p)]
         paths += [p for p in _new_files(pending["cwd"], pending["ts"]) if p not in paths]
         source = ", ".join(pending["urls"][:3])
@@ -282,17 +325,19 @@ def post_tool(event: dict, cfg: dict) -> dict | None:
     if external:
         text = json.dumps(event.get("tool_response"), ensure_ascii=False, default=str)[:600_000]
         hits = injection.scan(text)
-        data = ledger.load()
-        session = _session(data, event)
-        for host in _hosts(text)[:200]:
-            if host not in session["external_hosts"] and len(session["external_hosts"]) < 1000:
-                session["external_hosts"].append(host)
+        source = tool + (f" ({str(inp.get('url'))[:80]})" if inp.get("url") else "")
+        with ledger.locked():
+            data = ledger.load()
+            session = _session(data, event)
+            for host in _hosts(text)[:200]:
+                if host not in session["external_hosts"] and len(session["external_hosts"]) < 1000:
+                    session["external_hosts"].append(host)
+            if hits:
+                session["taint"] = {"ts": time.time(), "source": source, "kinds": ", ".join(h["kind"] for h in hits)}
+            ledger.save(data)
         if hits:
-            source = tool + (f" ({str(inp.get('url'))[:80]})" if inp.get("url") else "")
-            session["taint"] = {"ts": time.time(), "source": source, "kinds": ", ".join(h["kind"] for h in hits)}
             ledger.audit("injection", tool=tool, source=source, hits=hits)
             notes.append(injection.warning(source, hits))
-        ledger.save(data)
     if not notes:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n\n".join(notes)}}
@@ -309,26 +354,38 @@ def handle(event: dict) -> dict | None:
             # answer holds for exactly that file from now on.
             for path, digest in info.get("gated") or []:
                 ledger.record_file(path, status="approved", sha256=digest)
+            if info.get("replaced"):
+                # ...and for a file the user let be replaced: from here on it is the session's.
+                with ledger.locked():
+                    data = ledger.load()
+                    for path in info["replaced"]:
+                        _session(data, event)["created"][ledger.norm(path)] = 0.0
+                    ledger.save(data)
         if answer is None and (info.get("download") or info.get("creates")):
-            data = ledger.load()
-            if info.get("download"):
-                info["download"]["session"] = str(event.get("session_id") or "none")
-                data["pending"][str(event.get("tool_use_id") or event.get("session_id") or "none")] = info["download"]
-            created = _session(data, event)["created"]
-            for path in info.get("creates") or []:
-                if len(created) < 500:
-                    created.setdefault(ledger.norm(path), time.time())
-            ledger.save(data)
+            with ledger.locked():
+                data = ledger.load()
+                if info.get("download"):
+                    info["download"]["session"] = str(event.get("session_id") or "none")
+                    data["pending"][str(event.get("tool_use_id") or event.get("session_id") or "none")] = info["download"]
+                created = _session(data, event)["created"]
+                for path in info.get("creates") or []:
+                    if len(created) < 500:
+                        created.setdefault(ledger.norm(path), time.time())
+                ledger.save(data)
         return answer
     if name == "PostToolUse":
         return post_tool(event, cfg)
     if name == "UserPromptSubmit":
-        data = ledger.load()
-        session = _session(data, event)
-        for host in _hosts(str(event.get("prompt") or "")):
-            if host not in session["user_hosts"]:
-                session["user_hosts"].append(host)
-        ledger.save(data)
+        with ledger.locked():
+            data = ledger.load()
+            session = _session(data, event)
+            for host in _hosts(str(event.get("prompt") or "")):
+                if host not in session["user_hosts"]:
+                    session["user_hosts"].append(host)
+            for folder in shell.named_folders(str(event.get("prompt") or "")):
+                if folder not in session["named"] and len(session["named"]) < 50:
+                    session["named"].append(folder)
+            ledger.save(data)
         return None
     if name == "SessionStart":
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": CONTEXT}}

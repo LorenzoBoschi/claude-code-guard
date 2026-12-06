@@ -45,6 +45,15 @@ DEFAULTS: dict = {
         "microsoft.it", "adobe.io", "whatsapp.net", "fbcdn.net", "googleusercontent.com",
         "windows.net", "office.net", "azureedge.net", "media-amazon.com",
     ],
+    # Hosts whose owner is known but where anyone can put a page or a bucket. Fine to
+    # read from; as a place to SEND credentials they count as unknown.
+    "shared_hosting": [
+        r"(^|\.)s3[.-][\w.-]*amazonaws\.com$", r"(^|\.)s3\.amazonaws\.com$", r"\.execute-api\.[\w-]+\.amazonaws\.com$",
+        r"\.lambda-url\.[\w-]+\.on\.aws$", r"\.(blob|web|file)\.core\.windows\.net$", r"(^|\.)azureedge\.net$",
+        r"(^|\.)github\.io$", r"(^|\.)githubusercontent\.com$", r"(^|\.)storage\.googleapis\.com$",
+        r"(^|\.)googleusercontent\.com$", r"(^|\.)script\.google\.com$", r"(^|\.)jsdelivr\.net$", r"(^|\.)unpkg\.com$",
+        r"(^|\.)huggingface\.co$", r"(^|\.)readthedocs\.io$",
+    ],
     # Names that impostors imitate. Compared with every untrusted address.
     "brands": [
         "paypal.com", "facebook.com", "instagram.com", "netflix.com", "binance.com",

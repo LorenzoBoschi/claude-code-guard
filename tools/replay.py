@@ -12,9 +12,11 @@ address in your history is looked up anywhere. Nothing leaves this computer.
     python tools/replay.py --skip my-test-repo   leave out sessions whose folder name contains a word
 
 Read the list it prints. A question you would have wanted is the guard working; one you
-would not have wanted is a false alarm worth reporting. Two things make the figure a
-little low: files that no longer exist cannot be deleted, so they raise nothing, and a
-yes to a program is remembered in real use but not here, so each run of it is counted.
+would not have wanted is a false alarm worth reporting. The figure is approximate in
+both directions. Too low: files that no longer exist cannot be deleted, so they raise
+nothing. Too high: a yes to a program is remembered in real use but not here, so each run
+of it is counted, and a file that exists today but was being created at the time looks
+like one being replaced.
 """
 
 import collections
@@ -43,16 +45,23 @@ from claude_code_guard import hook  # noqa: E402
 
 
 def tool_calls(path):
-    """(tool, input, folder it ran in) for every tool call recorded in one session, in order."""
+    """(tool, input, folder it ran in) for every tool call recorded in one session, in order.
+    What the user wrote comes through as the tool "(user)", with the text as its input."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            if '"tool_use"' not in line:
+            if '"tool_use"' not in line and '"type":"user"' not in line and '"type": "user"' not in line:
                 continue
             try:
                 record = json.loads(line)
             except ValueError:
                 continue
             content = (record.get("message") or {}).get("content")
+            if record.get("type") == "user":
+                said = content if isinstance(content, str) else " ".join(
+                    b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+                if said.strip():
+                    yield "(user)", {"prompt": said}, record.get("cwd") or ""
+                continue
             if not isinstance(content, list):
                 continue
             for block in content:
@@ -77,6 +86,9 @@ def main() -> int:
         for tool, tool_input, cwd in tool_calls(path):
             if total >= limit:
                 break
+            if tool == "(user)":  # the hook hears the user too: sites and folders they name count
+                hook.handle({"hook_event_name": "UserPromptSubmit", "session_id": f"replay-{number}", "prompt": tool_input["prompt"]})
+                continue
             seen = True
             total += 1
             event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input,

@@ -65,6 +65,11 @@ def is_lan(ip) -> bool:
     return ip.is_loopback or ip.is_link_local or any(ip.version == n.version and ip in n for n in _LAN)
 
 
+def is_shared(host: str, cfg: dict) -> bool:
+    """A host on a known domain where anyone can rent space: a bucket, a pages site, a CDN path."""
+    return any(re.search(pattern, host.lower()) for pattern in cfg.get("shared_hosting", ()))
+
+
 def is_trusted(host: str, cfg: dict) -> bool:
     host = host.lower()
     return any(host == d or host.endswith("." + d) for d in cfg["trusted_domains"])

@@ -103,7 +103,7 @@ REGENERABLE = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".
                "build", "target", ".venv", "venv", ".next", ".cache", ".tox", "coverage", ".gradle", "out"}
 # Places and names that hold credentials. Reading them is fine; sending them out is not.
 SECRETS = re.compile(
-    r"[\\/]\.ssh[\\/]|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s\\/\"'])\.env(\.\w+)?\b|\.aws[\\/]credentials|\.npmrc|\.netrc"
+    r"[\\/]\.ssh[\\/]|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s\\/\"'@=])\.env(\.\w+)?\b|\.aws[\\/]credentials|\.npmrc|\.netrc"
     r"|\.git-credentials|credentials\.json|\.gnupg|login data|cookies\.sqlite|[\\/]cookies\b|\bcmdkey\b|\bvaultcmd\b"
     r"|\bprintenv\b|(get-childitem|gci|dir|ls)\s+env:|\$env:\w*(key|token|secret|passw)\w*|\.claude[\\/]\.credentials"
     r"|\.kube[\\/]config|\.docker[\\/]config\.json|wallet\.dat", re.I)
@@ -431,6 +431,10 @@ def _judge_delete(path: str, recursive: bool, ctx: Context) -> tuple[str, str]:
     target = ledger.norm(path)
     home = ledger.norm(Path.home())
     cwd = ledger.norm(ctx.project or ctx.cwd)
+    for root in ctx.flags.get("roots", ()):
+        if ledger.within(target, root):
+            cwd = ledger.norm(root)  # a folder the user named in the conversation: part of the work
+            break
     if os.path.dirname(target) == target:
         return DENY, f"{path} is the root of a disk."
     if target == home or ledger.within(home, target):
@@ -760,8 +764,8 @@ def _candidates(name: str, words: list[str]) -> list[str]:
     """The words of a stage that may be files about to run."""
     found = []
     first = words[0]
-    if re.search(r"[\\/]", first) or first.startswith(".") or Path(first).suffix.lower() in files.EXEC_BINARY | files.EXEC_SCRIPT:
-        found.append(first)
+    if re.search(r"[\\/]", first) or first.startswith((".", "$", "%")) or Path(first).suffix.lower() in files.EXEC_BINARY | files.EXEC_SCRIPT:
+        found.append(first)  # a path, or a variable that may hold one
     if name in RUNNERS or name in ("powershell", "pwsh"):
         args = words[1:]
         for i, word in enumerate(args):
@@ -906,6 +910,7 @@ def _code_deletes(code: str, ctx: Context) -> None:
         level, detail = classify_delete(resolve(text, ctx), recursive, ctx)
         if level != ALLOW:
             ctx.verdict.add(level, "delete", "Code on the command line would delete " + detail)
+    _code_deletes_home(code, ctx)
     if re.search(r"\$_\.Delete\(", code):  # PowerShell: what a listing returns, deleted one by one
         listed = re.search(r"(?i)\b(?:get-childitem|gci|ls|dir|get-item|gi)\s+(?:-(?:path|literalpath)\s+)?([^\s|;)]+)", code)
         if listed and not listed.group(1).startswith("-"):
@@ -965,6 +970,146 @@ def _listing(name: str, args: list[str], ctx: Context) -> None:
         elif not word.startswith("-"):
             paths.append(word)
     ctx.flags["listing"] = ctx.flags["last_listing"] = ("paths", [p for p in paths if p] or ["."])
+
+
+MOVERS = {"mv", "move", "move-item", "mi", "ren", "rename", "rename-item", "rni"}
+OVERWRITERS = {"set-content", "out-file", "clear-content", "clc", "truncate", "tee", "tee-object"}
+COPIERS = {"cp", "copy", "copy-item", "cpi"}
+_NOWHERE = {"/dev/null", "nul", "$null", "/dev/stdout", "/dev/stderr"}
+_DELETE_ANY = re.compile(
+    r"(?:rmtree|os\.remove|os\.unlink|os\.rmdir|os\.removedirs|unlinkSync|rmSync|rmdirSync|fs\.rm|fs\.unlink|send2trash)\(\s*([^;\n]{0,200})", re.I)
+_HOMEISH = re.compile(r"expanduser\(|Path\.home\(\)|homedir\(\)|USERPROFILE|HOMEPATH|\bHOME\b", re.I)
+_HOME_ITSELF = re.compile(
+    r"""^(?:os\.path\.)?expanduser\(\s*r?["']~[\\/]?["']\s*\)$|^(?:pathlib\.)?Path\.home\(\)$|^(?:os\.)?homedir\(\)$"""
+    r"""|^os\.environ(?:\.get)?[\[(]\s*["'](?:USERPROFILE|HOME)["']\s*[\])]$|^process\.env\.(?:USERPROFILE|HOME)$""", re.I)
+
+
+def _named_and_positional(args: list[str]) -> tuple[list[str], list[str], str | None]:
+    """(sources named with -Path, bare arguments, destination named with -Destination)."""
+    named, bare, destination = [], [], None
+    i = 0
+    while i < len(args):
+        word, low = args[i], args[i].lower()
+        if low in ("-path", "-literalpath", "-filepath", "-lp") and i + 1 < len(args):
+            named += [p for p in args[i + 1].split(",") if p]
+            i += 2
+        elif low in ("-destination", "-newname", "-t", "--target-directory") and i + 1 < len(args):
+            destination = args[i + 1]
+            i += 2
+        elif low in _PS_VALUE | {"-value", "-encoding", "-s", "--size", "-inputobject"} and i + 1 < len(args):
+            i += 2
+        elif word in ("<", ">") or (low.startswith("-") and len(low) > 1):
+            i += 1
+        else:
+            bare.append(word)
+            i += 1
+    return named, bare, destination
+
+
+def judge_overwrite(raw: str, ctx: Context, how: str) -> None:
+    """Replacing what is in a file loses it as surely as deleting the file does."""
+    text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
+    if dynamic or text.lower() in _NOWHERE or text.startswith("&"):
+        return
+    full = resolve(text, ctx)
+    if not os.path.isfile(full):
+        return  # a new file loses nothing
+    level, detail = classify_delete(full, False, ctx)
+    if level != ALLOW:
+        ctx.verdict.add(level, "overwrite", f"{how} replaces what is in the file. " + detail)
+
+
+def _move(args: list[str], ctx: Context) -> None:
+    """Moving something away is, for the place it was in, a deletion.
+
+    Moving things around inside the project is ordinary work and is left alone; so is a
+    source only known at run time, as in every loop that renames files.
+    """
+    named, bare, destination = _named_and_positional(args)
+    sources = named or (bare if destination else bare[:-1] if len(bare) > 1 else bare)
+    for raw in sources:
+        text, dynamic = expand(raw, ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))
+        if dynamic:
+            continue
+        full = resolve(text, ctx)
+        project = ctx.project or ctx.cwd
+        if not re.search(r"[*?\[]", text) and ledger.within(full, project) and ledger.norm(full) != ledger.norm(project):
+            continue
+        probe = Context(ctx.cwd, ctx.cfg, ctx.dialect, Verdict(), [], [], False, ctx.depth, ctx.flags, ctx.created, ctx.project)
+        _delete("rm", ["-r", "--", raw] if ctx.dialect == "bash" else ["-recurse", raw], probe)
+        for finding in probe.verdict.findings:
+            if finding.level != ALLOW:
+                ctx.verdict.add(finding.level, "move", "Moving it away empties the place it was in. " + finding.detail)
+
+
+def _overwrite(name: str, args: list[str], ctx: Context) -> None:
+    lows = [a.lower() for a in args]
+    if name in ("tee", "tee-object") and any(a in ("-a", "--append", "-append") for a in lows):
+        return
+    if name == "out-file" and "-append" in lows:
+        return
+    named, bare, _destination = _named_and_positional(args)
+    targets = named or (bare if name in ("tee", "truncate") else bare[:1])
+    for raw in targets:
+        judge_overwrite(raw, ctx, f"'{name}'")
+
+
+def _copy_over(args: list[str], ctx: Context) -> None:
+    named, bare, destination = _named_and_positional(args)
+    target = destination or (bare[-1] if len(bare) > 1 else None)
+    if target:
+        judge_overwrite(target, ctx, "Copying onto it")
+
+
+def _redirections(words: list[str], ctx: Context) -> None:
+    """`command > file` empties the file first. `>>` adds to it and is left alone."""
+    for i, word in enumerate(words):
+        if word != ">" or i + 1 >= len(words):
+            continue
+        if words[i + 1] == ">" or (i and words[i - 1] == ">"):
+            continue
+        judge_overwrite(words[i + 1], ctx, "Redirecting into it")
+
+
+def _code_deletes_home(code: str, ctx: Context) -> None:
+    """Deletions in code whose target is computed, but computed from your home folder.
+
+    `shutil.rmtree(os.path.expanduser('~'))` has no path written out, and no doubt about
+    where it points either.
+    """
+    home = str(Path.home())
+    for call in _DELETE_ANY.finditer(code):
+        arg = call.group(1).strip()
+        if not arg or arg[0] in "\"'" or arg[:2] in ('r"', "r'") or not _HOMEISH.search(arg):
+            continue  # written out (judged elsewhere), or nothing to do with home
+        first, depth = "", 0
+        for char in arg:  # the first argument of the call, up to its own comma or closing bracket
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif char == "," and depth == 0:
+                break
+            first += char
+        first = first.strip()
+        target = None
+        # Only when the whole argument is one of these shapes is the target known.
+        under = re.fullmatch(r"""(?:os\.path\.)?expanduser\(\s*r?(["'])~([^"']*)\1\s*\)""", first)
+        joined = re.fullmatch(r"""(?:pathlib\.)?Path\.home\(\)((?:\s*/\s*r?(["'])[^"']*\2)+)""", first)
+        if _HOME_ITSELF.match(first):
+            target = home
+        elif under:
+            target = home + under.group(2)
+        elif joined:
+            target = os.path.join(home, *re.findall(r"""["']([^"']*)["']""", joined.group(1)))
+        if target is None:
+            ctx.verdict.add(ASK, "delete", "Code on the command line deletes something under your home folder; which part is only known when it runs.")
+            continue
+        level, detail = classify_delete(target, True, ctx)
+        if level != ALLOW:
+            ctx.verdict.add(level, "delete", "Code on the command line would delete " + detail)
 
 
 def _stage(words: list[str], ctx: Context) -> None:
@@ -1044,9 +1189,16 @@ def _stage(words: list[str], ctx: Context) -> None:
                     _analyze(part.strip(), sub)
                     ctx.is_download = ctx.is_download or sub.is_download
 
+    _redirections(words, ctx)
     if name in ("cd", "pushd", "set-location", "sl", "chdir"):
         _change_dir(args, ctx)
         return
+    if name in MOVERS:
+        _move(args, ctx)
+    if name in OVERWRITERS or (name == "sc" and ctx.dialect != "bash" and not {"stop", "delete", "config", "create", "query", "start"} & set(lows[:1])):
+        _overwrite(name, args, ctx)
+    if name in COPIERS:
+        _copy_over(args, ctx)
     if name in _LISTERS or name == "find":
         _listing(name, args, ctx)
     if name in ("mkdir", "md", "new-item", "ni"):
@@ -1184,12 +1336,38 @@ def _analyze(command: str, ctx: Context) -> None:
                 ctx.verdict.add(ASK, "unreadable", "The command is nested too deeply to read.")
 
 
-def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: dict | None = None) -> Context:
+def named_folders(text: str) -> list[str]:
+    """Folders and files the user wrote out in a message, as far as they exist.
+
+    Only what is narrower than the personal folders counts: saying "it is on the Desktop"
+    does not make the whole Desktop part of the work.
+    """
+    found: list[str] = []
+    too_wide = {ledger.norm(p) for p in _personal_dirs()} | {ledger.norm(Path.home())}
+    for start in re.finditer(r"""(?:[A-Za-z]:[\\/]|~[\\/])[^\r\n"<>|*?]{2,260}""", text or ""):
+        candidate = start.group(0).rstrip(" .,;:)'\u201d\u2019")
+        while candidate:
+            path = os.path.expanduser(candidate)
+            if os.path.exists(path):
+                full = ledger.norm(path)
+                wide = full in too_wide or os.path.dirname(full) == full or ledger.within(Path.home(), full) \
+                    or any(ledger.within(full, c) for c in _critical_dirs())
+                if not wide and full not in found:
+                    found.append(full)
+                break
+            cut = max(candidate.rfind(" "), candidate.rfind("\\"), candidate.rfind("/"))
+            candidate = candidate[:cut].rstrip(" .,;:)'") if cut > 3 else ""
+    return found
+
+
+def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: dict | None = None,
+            roots: list | None = None) -> Context:
     """Read one command. The verdict and what it would download are in the returned context.
 
     `created` is what the session has made so far (path -> when), as the hook remembers it.
     """
     ctx = Context(cwd=cwd, cfg=cfg, dialect=dialect, created=created or {}, project=cwd)
+    ctx.flags["roots"] = list(roots or ())
     command, bodies = lift_heredocs(command)
     _analyze(command, ctx)
     for kind, body in bodies:
@@ -1224,7 +1402,7 @@ def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: d
     ctx.download_urls = list(dict.fromkeys(found))
     if ctx.flags.get("sends"):
         hosts = [urls.urlsplit(u).hostname or "" for u in found]
-        unknown = any(h and not urls.is_trusted(h, cfg) for h in hosts) or not hosts
+        unknown = any(h and (not urls.is_trusted(h, cfg) or urls.is_shared(h, cfg)) for h in hosts) or not hosts
         # A key file leaving the PC is one thing; calling an API with its own token from the
         # environment is everyday work. They are judged differently.
         from_file = bool(SECRETS.search(_SECRET_ENV.sub("", command)))
