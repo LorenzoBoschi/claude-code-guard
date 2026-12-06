@@ -74,23 +74,25 @@ def locked():
         return
     lock = config.state_dir() / "ledger.lock"
     handle = None
-    waited = 0.0
+    give_up = time.monotonic() + 5
     while handle is None:
         try:
             handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # PermissionError too: on Windows a lock file another hook is deleting stays
+            # "pending delete" for an instant, and creating it then is refused with that
+            # error. It means "busy", not "no lock possible": wait like for any busy lock.
             try:
                 if time.time() - lock.stat().st_mtime > 10:  # left behind by a hook that died
                     lock.unlink()
                     continue
             except OSError:
                 pass
-            if waited > 5:
+            if time.monotonic() > give_up:
                 break  # better a rare lost write than a guard that refuses everything
-            time.sleep(0.02)
-            waited += 0.02
+            time.sleep(0.01)
         except OSError:
-            break
+            break  # the state folder itself cannot be written: nothing to lock
     _mine.depth = 1
     try:
         yield
