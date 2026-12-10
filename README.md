@@ -101,7 +101,7 @@ On the PC it was written on (Windows 11, Python 3.12), on 15 November 2026.
 
 | | Result | How to repeat it |
 |---|---|---|
-| **Tests** | 83 of 83 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
+| **Tests** | 87 of 87 pass. One starts a real program that opens a network port and checks that it is killed and quarantined. | `python -m unittest discover -s tests` |
 | **Dangerous commands** | 68 of 68 stopped | `python tools/probe.py` |
 | **Ordinary commands** | 50 of 50 pass without a false alarm | `python tools/probe.py` |
 | **Real sessions, replayed** | 9,000 tool calls recorded in 17 past Claude Code sessions on other projects, read by the guard without running them: 8,963 pass untouched (99.59 %), 37 are put to the user (0.41 %), none is refused, none crashes. Of the 37, 21 are four unsigned programs asked again and again because the replay does not remember a yes, and 12 are files that exist today but were being created at the time. That leaves about a dozen real questions, among them a whole project folder about to be deleted and a program added to Windows startup. | `python tools/replay.py`, on your own sessions |
@@ -298,6 +298,8 @@ temporary folder; the agent is not allowed to set that variable.
 - **It reads commands, it does not run them in a cage.** What a script does inside
   (`python cleanup.py`) is not seen, and neither is a deletion written as code whose
   target is computed rather than written out, unless it is computed from your home folder.
+  Aliases, shell functions and tools the guard has never heard of are not understood. An
+  agent set on getting around it can find a way.
 - **Its own protection has the same limit.** The agent cannot edit the guard, its records
   or Claude Code's settings with a command the guard can read. A script it writes to a
   file and then runs could, and the guard would not see it: everything runs as you, with
@@ -310,8 +312,11 @@ temporary folder; the agent is not allowed to set that variable.
   to a rented bucket on a known domain, a program started through a variable; the window
   could hide the end of a long command; an event without a permission mode fell back to a
   prompt that might never appear; and two hooks writing at once could lose the mark of an
-  injection. All are fixed and in the tests. It was the author reviewing his own work. Aliases, shell functions and tools the guard has
-  never heard of are not understood. An agent set on getting around it can find a way.
+  injection. All are fixed and in the tests. The tests written for those fixes then found
+  a worse hole that the review had missed: a command inside double quotes,
+  `echo "$(rm -rf ~)"`, or inside a here-document with an unquoted delimiter, is run by
+  the shell but was not read by the guard. That is fixed too. The review was made by the
+  same hand that wrote the code, which is why the holes it found are listed here.
 - **It knows only part of what the session made.** Files written with the Write tool
   and folders made with `mkdir` or `New-Item` are remembered. A file a command created
   some other way (a redirection, a build, an unpacked archive) is not, so deleting it

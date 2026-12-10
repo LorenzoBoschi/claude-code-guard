@@ -510,6 +510,86 @@ def _guard_inspection(words: list[str]) -> bool:
     return bool(rest) and rest[0] in _INSPECTIONS
 
 
+def substitutions(text: str, dialect: str, anywhere: bool = False) -> list[str]:
+    """The commands a shell runs from inside a string: $( ... ), and `...` in bash.
+
+    By default only those inside double quotes, the ones the word-by-word reader cannot
+    see: `echo "$(rm -rf ~)"` runs the deletion just as `echo $(rm -rf ~)` does. Single
+    quotes are left alone, since there nothing runs. With anywhere=True quotes are
+    ordinary characters, as in the text of a here-document.
+    """
+    found: list[str] = []
+    quote = None
+    i, n = 0, len(text)
+    escape = "\\" if dialect == "bash" else "`"
+    while i < n:
+        c = text[i]
+        if not anywhere and quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+            continue
+        if c == escape:
+            i += 2  # an escaped character, \$( or `$( , is literal
+            continue
+        if not anywhere and c == "'" and quote is None:
+            quote = "'"
+            i += 1
+            continue
+        if not anywhere and c == '"':
+            quote = None if quote == '"' else '"'
+            i += 1
+            continue
+        active = anywhere or quote == '"'
+        if active and c == "$" and text[i + 1:i + 2] == "(" and text[i + 2:i + 3] != "(":  # $(( )) is arithmetic
+            depth, j = 0, i + 1
+            while j < n:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            found.append(text[i + 2:j])
+            i = j + 1
+            continue
+        if active and dialect == "bash" and c == "`":
+            j = text.find("`", i + 1)
+            j = n if j == -1 else j
+            found.append(text[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return [inner for inner in found if inner.strip()]
+
+
+def _without_inspected_text(command: str, dialect: str) -> str:
+    """The command with the quoted text handed to the guard's own check, site or verify left out.
+
+    `claude-code-guard check "python -c \"...rmtree(...)\""` asks about a command; it does
+    not run it. Read whole, the text inside looked like a deletion and the question itself
+    was refused. Left out only when nothing in it can run: a quoted argument holding $( )
+    or a backtick is kept, because a shell runs that before the guard ever sees it. Where
+    the text cannot be found again in the command exactly once, it is kept too.
+    """
+    out = command
+    for statement in tokenize(command, dialect):
+        for words in statement:
+            if not _guard_inspection(words):
+                continue
+            for word in words[1:]:
+                if not re.search(r"\s", word) or "$(" in word or "`" in word:
+                    continue
+                spellings = [word, word.replace('"', '\\"'), word.replace("\\", "\\\\").replace('"', '\\"')]
+                for quote in ('"', "'"):
+                    needle = next((quote + s + quote for s in spellings if out.count(quote + s + quote) == 1), None)
+                    if needle:
+                        out = out.replace(needle, quote + quote)
+                        break
+    return out
+
+
 def _find_matches(root: str, patterns: list[str], cap: int = 20000) -> list[str] | None:
     """What `find root -name pattern` would match, by name alone. None when too much to list.
 
@@ -786,7 +866,15 @@ def _download(name: str, words: list[str], ctx: Context) -> None:
     # Does a file land on disk, or does the content only go by on its way to a pipe?
     to_stdout = name == "wget" and any(a in ("-qo-", "-o-") for a in lows) or (
         name == "wget" and "-O" in args and args[args.index("-O") + 1:args.index("-O") + 2] == ["-"])
-    if name in ("start-bitstransfer", "bitsadmin", "certutil", "aria2c") or (name == "wget" and not to_stdout) \
+    # An output named /dev/null, NUL or $null is thrown away: nothing lands. `curl -o
+    # /dev/null -w '%{http_code}' URL` only asks a server how it is.
+    named = [args[i + 1].lower() for i, a in enumerate(args[:-1])
+             if (a in _OUT_FLAGS or a.lower() in _OUT_FLAGS) and (a != "-O" or name == "wget")]
+    thrown_away = bool(named) and all(v in _NOWHERE for v in named) and not (
+        name == "curl" and any(a in ("-O", "--remote-name", "--remote-name-all", "-J") for a in args))
+    if thrown_away:
+        pass
+    elif name in ("start-bitstransfer", "bitsadmin", "certutil", "aria2c") or (name == "wget" and not to_stdout) \
             or any(a in ("-O", "--remote-name", "-J") for a in args) or any(a in _OUT_FLAGS for a in lows if a != "-o") \
             or (name == "curl" and "-o" in args):
         ctx.flags["lands"] = True
@@ -795,7 +883,7 @@ def _download(name: str, words: list[str], ctx: Context) -> None:
         word = args[i]
         low = word.lower()
         if (word in _OUT_FLAGS or low in _OUT_FLAGS) and word != "-O" or (word == "-O" and name == "wget"):
-            if i + 1 < len(args):
+            if i + 1 < len(args) and args[i + 1].lower() not in _NOWHERE:
                 ctx.outputs.append(resolve(expand(args[i + 1], ctx.cwd, ctx.flags.get("assigned", ()), ctx.flags.get("values"))[0], ctx))
             i += 2
             continue
@@ -883,6 +971,10 @@ def lift_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
         else:
             kind = "data"
         bodies.append((kind, "\n".join(body)))
+        if kind != "shell" and not found.group(1):
+            # <<EOF without quotes: the shell runs every $( ) and `...` in the text before
+            # handing it on, whatever receives it. <<'EOF' is text and nothing more.
+            bodies.append(("expands", "\n".join(body)))
         kept.append(before + " " + after)
         i = j + 1
     out = "\n".join(kept)
@@ -890,6 +982,8 @@ def lift_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
     runs_text = bool(re.search(r"(?i)\b(iex|invoke-expression)\b|\|\s*(powershell|pwsh|cmd)\b", out))
     for found in list(_HERESTRING.finditer(out)):
         bodies.append(("shell" if runs_text else "data", found.group(2)))
+        if not runs_text and found.group(1) == '"':
+            bodies.append(("expands", found.group(2)))  # @" "@ runs its $( ); @' '@ does not
     out = _HERESTRING.sub(lambda m: m.group(1) * 2, out)
     return out, bodies
 
@@ -1316,6 +1410,14 @@ def _analyze(command: str, ctx: Context) -> None:
     if settings:
         ctx.verdict.add(ASK, "self-protection", "The command touches Claude Code settings, where the safety hooks are switched on, with something other than a plain read.")
 
+    # Commands run from inside double quotes are commands too.
+    if ctx.depth < 4:
+        for inner in substitutions(command, ctx.dialect):
+            sub = Context(ctx.cwd, ctx.cfg, ctx.dialect, ctx.verdict, ctx.download_urls, ctx.outputs,
+                          ctx.is_download, ctx.depth + 1, ctx.flags, ctx.created, ctx.project)
+            _analyze(inner, sub)
+            ctx.is_download = ctx.is_download or sub.is_download
+
     for stages in tokenize(command, ctx.dialect):
         ctx.flags.pop("listing", None)
         if len(stages) > 1:
@@ -1369,6 +1471,7 @@ def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: d
     ctx = Context(cwd=cwd, cfg=cfg, dialect=dialect, created=created or {}, project=cwd)
     ctx.flags["roots"] = list(roots or ())
     command, bodies = lift_heredocs(command)
+    command = _without_inspected_text(command, dialect)
     _analyze(command, ctx)
     for kind, body in bodies:
         if kind == "shell":   # fed to a shell: commands like any other
@@ -1385,6 +1488,12 @@ def analyze(command: str, cwd: str, cfg: dict, dialect: str = "bash", created: d
                 ctx.flags["secrets"] = True
             if _SENDS.search(body.lower()):
                 ctx.flags["sends"] = True
+        elif kind == "expands":  # text whose $( ) the shell runs: those are commands
+            for inner in substitutions(body, dialect, anywhere=True):
+                sub = Context(ctx.cwd, cfg, dialect, ctx.verdict, ctx.download_urls, ctx.outputs, ctx.is_download, 1, ctx.flags, ctx.created, ctx.project)
+                _analyze(inner, sub)
+                ctx.is_download = ctx.is_download or sub.is_download
+                command += "\n" + inner
     # An address handed to the guard's own `site` or `check` is being asked about, not
     # visited: stopping that command would stop the agent from asking in the first place.
     asked_about = {url for stages in tokenize(command, dialect) for words in stages
